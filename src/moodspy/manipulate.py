@@ -17,7 +17,7 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from ._alphabet import ALPHABET, encode
+from ._alphabet import ALPHABET, encode, encode_many
 from .motifs import Motif, as_motif, as_motif_list, check_background
 
 #: universalmotif's default motif pseudocount (its ``pseudocount`` slot).
@@ -54,6 +54,8 @@ def ppm(motif: Any, pseudocount: float = UM_PSEUDOCOUNT) -> np.ndarray:
     matrices are only renormalised, without a pseudocount. Log-odds matrices
     are converted back with their own background.
     """
+    if not np.isfinite(pseudocount) or pseudocount < 0:
+        raise ValueError("pseudocount must be finite and >= 0")
     m = as_motif(motif)
     if m.kind == "counts":
         mat = m.matrix
@@ -92,7 +94,7 @@ def _ic_columns(p: np.ndarray, background: np.ndarray, relative_entropy: bool) -
         return np.maximum(h, 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
         ent = np.where(p > 0, -p * np.log2(p), 0.0).sum(axis=0)
-    return p * (2.0 - ent)
+    return p * np.maximum(2.0 - ent, 0.0)
 
 
 def icm(
@@ -265,6 +267,8 @@ def create_motif(
     """
     if consensus is None:
         consensus = 10
+    if isinstance(consensus, (bool, np.bool_)):
+        raise TypeError("consensus cannot be a bool; pass an IUPAC string, sequence of sites, int length, or None")
     if isinstance(consensus, (int, np.integer)):
         if consensus < 1:
             raise ValueError("motif length must be at least 1")
@@ -340,7 +344,7 @@ def sample_sites(motif: Any, n: int = 100, rng: RngLike = None) -> list[str]:
     cum = np.cumsum(p, axis=0)
     cum[-1] = 1.0
     u = gen.random((n, p.shape[1]))
-    idx = (u[:, None, :] > cum[None, :, :]).sum(axis=1)
+    idx = np.minimum((u[:, None, :] >= cum[None, :, :]).sum(axis=1), 3)
     letters = np.frombuffer(ALPHABET.encode(), dtype=np.uint8)[idx]
     return [row.tobytes().decode() for row in letters]
 
@@ -349,14 +353,21 @@ def round_motif(motif: Any, pct_tolerance: float = 0.05) -> Motif:
     """Set probabilities below ``pct_tolerance`` to zero and renormalise.
 
     Returns a probability motif (universalmotif converts back to the
-    original type; here use ``Motif.log_odds`` etc. as needed).
+    original type; here use ``Motif.log_odds`` etc. as needed). Columns
+    where every entry falls below ``pct_tolerance`` (or sums to zero) are
+    set to uniform probabilities ``0.25``.
     """
     if not 0 <= pct_tolerance <= 1:
         raise ValueError("pct_tolerance must be between 0 and 1")
     m = as_motif(motif)
     p = ppm(m, pseudocount=0.0)
     p = np.where(p < pct_tolerance, 0.0, p)
-    p = p / p.sum(axis=0, keepdims=True)
+    colsum = p.sum(axis=0, keepdims=True)
+    zero = colsum[0] == 0.0
+    if zero.any():
+        p[:, zero] = 0.25
+        colsum[:, zero] = 1.0
+    p = p / colsum
     out = Motif.from_probabilities(p, name=m.name, id=m.id, nsites=motif_nsites(m), meta=m.meta)
     out.label = m._label
     return out
@@ -372,15 +383,22 @@ def score_match(motif: Any, sites: str | Iterable[str], background: Any = None,
     """
     m = as_motif(motif)
     pwm = m.log_odds(background, pseudocount)
-    single = isinstance(sites, str)
-    seqs = [sites] if single else list(sites)
-    out = np.empty(len(seqs))
-    cols = np.arange(m.length)
-    for i, s in enumerate(seqs):
-        if len(s) != m.length:
-            raise ValueError(f"site {s!r} has length {len(s)}, motif has length {m.length}")
-        codes = encode(s)
-        out[i] = -np.inf if (codes > 3).any() else pwm[codes, cols].sum()
+    seqs = [sites] if isinstance(sites, str) else list(sites)
+    n = len(seqs)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    w = m.length
+    codes, offsets = encode_many(seqs)
+    lengths = np.diff(offsets)
+    bad = np.flatnonzero(lengths != w)
+    if bad.size:
+        i = int(bad[0])
+        raise ValueError(f"site {seqs[i]!r} has length {len(seqs[i])}, motif has length {w}")
+    grid = codes.reshape(n, w)
+    invalid = (grid > 3).any(axis=1)
+    safe = np.minimum(grid, np.uint8(3))
+    out = pwm[safe, np.arange(w)].sum(axis=1)
+    out[invalid] = -np.inf
     return out
 
 

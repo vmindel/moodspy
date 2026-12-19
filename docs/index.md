@@ -25,8 +25,8 @@ res.to_anndata()
 - **Same answers as motifmatchr.** With `motifmatchr_compat=True` it agrees exactly with
   motifmatchr 1.30, and by default it fixes two upstream bugs
   ([details](tutorials/from-motifmatchr.md)).
-- **Python-native I/O.** It reads JASPAR, MEME, HOMER, HOCOMOCO and TRANSFAC motifs, takes regions
-  as DataFrames, BED, pyranges or AnnData, and returns SciPy sparse matrices, pandas or
+- **Python-native I/O.** It reads JASPAR, MEME, HOMER, HOCOMOCO and TRANSFAC motifs (including `.gz`), takes regions
+  as DataFrames, BED, pyranges or AnnData, and returns SciPy sparse matrices, pandas, bedGraph tracks (`motif_tracks`) or
   AnnData.
 - **universalmotif's motif and sequence tools.** Information content, consensus,
   trimming, motif comparison with Tomtom-style p-values, merging, clustering, logos,

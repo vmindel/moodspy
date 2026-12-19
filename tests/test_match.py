@@ -46,6 +46,9 @@ def test_matches_and_scores(motifs, rng):
 
     df = full.to_dataframe("counts")
     assert df.shape == (50, 3) and df.index[0] == "s0"
+    with pytest.raises(ValueError, match="assay"):
+        full.to_dataframe("bogus")
+    pytest.importorskip("anndata")
     ad = full.to_anndata()
     assert ad.shape == (50, 3) and set(ad.layers.keys()) - {None} == {"scores", "counts"}
     assert ad.uns["motif_matching"]["p_cutoff"] == 5e-5

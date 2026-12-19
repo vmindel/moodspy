@@ -42,7 +42,7 @@ def valid_runs(codes, offsets, run):
 
 
 @numba.njit(nogil=True, cache=True)
-def window_candidates(k_lo, k_hi, w, mat_flat, mat_off, mat_len, wp, thr, la0, store):
+def window_candidates(k_lo, k_hi, w, mat_flat, mat_off, mat_len, wp, thr, la0, store, max_entries):
     """Lookup-table entries of matrices ``k_lo .. k_hi - 1``.
 
     For each matrix, every ``w``-mer code whose window score plus the best
@@ -53,10 +53,11 @@ def window_candidates(k_lo, k_hi, w, mat_flat, mat_off, mat_len, wp, thr, la0, s
     matrix, then code. Window scores are summed left to right.
 
     Returns ``(code, matrix, window score, number of entries)``. With
-    ``store=False`` the entries are only counted and the arrays are empty.
+    ``store=False`` the entries are only counted and the arrays are empty;
+    if ``max_entries > 0`` counting aborts early once ``n > max_entries``.
     """
-    cap = 4096
-    o_code = np.empty(cap, dtype=np.int64)
+    cap = 4096 if store else 1
+    o_code = np.empty(cap, dtype=np.uint32)
     o_mat = np.empty(cap, dtype=np.int32)
     o_score = np.empty(cap, dtype=np.float64)
     n = 0
@@ -67,20 +68,30 @@ def window_candidates(k_lo, k_hi, w, mat_flat, mat_off, mat_len, wp, thr, la0, s
         mw = min(mat_len[k], w)
         if mw == 0:
             continue
+        tk = thr[k]
+        if np.isnan(tk) or tk == np.inf:
+            continue
         base = mat_off[k] + wp[k] * 4
         free = 2 * (w - mw)
         n_free = 1 << free
-        scale = max(1.0, abs(thr[k]), abs(la0[k]))
-        sufmax[mw] = 0.0
-        for d in range(mw - 1, -1, -1):
-            mx = mat_flat[base + d * 4]
-            for c in range(4):
-                v = mat_flat[base + d * 4 + c]
-                mx = max(mx, v)
-                scale = max(scale, abs(v) * mw)
-            sufmax[d] = sufmax[d + 1] + mx
-        # pruning bound, loosened so rounding can never drop a real entry
-        limit = thr[k] - la0[k] - 1e-9 * scale
+        la_k = la0[k]
+        if tk == -np.inf:
+            limit = -np.inf
+        else:
+            scale = max(1.0, abs(tk), abs(la_k))
+            sufmax[mw] = 0.0
+            for d in range(mw - 1, -1, -1):
+                mx = mat_flat[base + d * 4]
+                for c in range(4):
+                    v = mat_flat[base + d * 4 + c]
+                    if v > mx:
+                        mx = v
+                    av = abs(v) * mw
+                    if av > scale:
+                        scale = av
+                sufmax[d] = sufmax[d + 1] + mx
+            # pruning bound, loosened so rounding can never drop a real entry
+            limit = tk - la_k - 1e-9 * scale
         depth = 0
         digit[0] = 0
         prefix[0] = 0.0
@@ -93,23 +104,25 @@ def window_candidates(k_lo, k_hi, w, mat_flat, mat_off, mat_len, wp, thr, la0, s
                 continue
             s = prefix[depth] + mat_flat[base + depth * 4 + c]
             if depth == mw - 1:
-                if s + la0[k] >= thr[k]:
+                if s + la_k >= tk:
+                    if not store:
+                        n += n_free
+                        if max_entries > 0 and n > max_entries:
+                            return o_code[:0].copy(), o_mat[:0].copy(), o_score[:0].copy(), n
+                        digit[depth] += 1
+                        continue
                     hi = 0
                     for t in range(mw):
                         hi = (hi << 2) | digit[t]
                     hi <<= free
-                    if not store:
-                        n += n_free
-                        digit[depth] += 1
-                        continue
                     if n + n_free > cap:
                         while n + n_free > cap:
                             cap *= 2
-                        o_code = _grow_i64(o_code, cap)
+                        o_code = _grow_u32(o_code, cap)
                         o_mat = _grow_i32(o_mat, cap)
                         o_score = _grow_f64(o_score, cap)
                     for low in range(n_free):
-                        o_code[n] = hi | low
+                        o_code[n] = np.uint32(hi | low)
                         o_mat[n] = k
                         o_score[n] = s
                         n += 1
@@ -175,7 +188,7 @@ def _code_at(codes, t, seq_end):
 
 @numba.njit(nogil=True, cache=True)
 def scan_positions(
-    codes, run, units, w, max_wp,
+    codes, run, units, w, max_wp, min_rem,
     tab_ptr, tab_mat, tab_score,
     mat_flat, mat_off, mat_len, wp, full, thr,
     la_off, la_order, la_bound,
@@ -199,6 +212,8 @@ def scan_positions(
             code = (code << 2) | _code_at(codes, t, e)
         for i in range(a, stop):
             code = ((code << 2) | _code_at(codes, i + w - 1, e)) & mask
+            if run[i] < min_rem:
+                continue
             for ent in range(tab_ptr[code], tab_ptr[code + 1]):
                 k = tab_mat[ent]
                 start = i - wp[k]
@@ -227,7 +242,7 @@ def scan_positions(
 
 @numba.njit(nogil=True, cache=True)
 def scan_summary(
-    codes, run, units, w, max_wp, n_motifs,
+    codes, run, units, w, max_wp, min_rem, n_motifs,
     tab_ptr, tab_mat, tab_score,
     mat_flat, mat_off, mat_len, wp, full, thr,
     la_off, la_order, la_bound,
@@ -259,6 +274,8 @@ def scan_summary(
             code = (code << 2) | _code_at(codes, t, e)
         for i in range(a, stop):
             code = ((code << 2) | _code_at(codes, i + w - 1, e)) & mask
+            if run[i] < min_rem:
+                continue
             for ent in range(tab_ptr[code], tab_ptr[code + 1]):
                 k = tab_mat[ent]
                 start = i - wp[k]
@@ -271,7 +288,7 @@ def scan_summary(
                                     mat_flat, mat_off, la_off, la_order, la_bound)
                     if score == -np.inf:
                         continue
-                j = k % n_motifs
+                j = k - n_motifs if k >= n_motifs else k
                 if cnt[j] == 0:
                     touched[nt] = j
                     nt += 1
@@ -298,6 +315,117 @@ def scan_summary(
 
 
 @numba.njit(nogil=True, cache=True)
+def dense_summary(codes, run, units, n_motifs, mat_flat, mat_off, mat_len):
+    """Direct tiled summary when every placement passes threshold (e.g. ``p_cutoff=1``).
+
+    Avoids building or walking a lookup table: scores forward and reverse
+    strands directly in registers per (unit, motif).
+    """
+    cap = 1024
+    o_seq = np.empty(cap, dtype=np.int64)
+    o_mot = np.empty(cap, dtype=np.int32)
+    o_cnt = np.empty(cap, dtype=np.int64)
+    o_best = np.empty(cap, dtype=np.float64)
+    n = 0
+    tile = 2048
+    cnt = np.zeros(n_motifs, dtype=np.int64)
+    best = np.full(n_motifs, -np.inf)
+    for u in range(units.shape[0]):
+        sidx = units[u, 0]
+        a = units[u, 1]
+        rend = units[u, 2]
+        for t0 in range(a, rend, tile):
+            t1 = min(t0 + tile, rend)
+            for j in range(n_motifs):
+                m = mat_len[j]
+                off_f = mat_off[j]
+                off_r = mat_off[n_motifs + j]
+                c_loc = cnt[j]
+                b_loc = best[j]
+                for i in range(t0, t1):
+                    if run[i] < m:
+                        continue
+                    sf = 0.0
+                    sr = 0.0
+                    for c in range(m):
+                        base_c = codes[i + c]
+                        sf += mat_flat[off_f + c * 4 + base_c]
+                        sr += mat_flat[off_r + c * 4 + base_c]
+                    c_loc += 2
+                    if sf > b_loc:
+                        b_loc = sf
+                    if sr > b_loc:
+                        b_loc = sr
+                cnt[j] = c_loc
+                best[j] = b_loc
+        if n + n_motifs > cap:
+            while n + n_motifs > cap:
+                cap *= 2
+            o_seq = _grow_i64(o_seq, cap)
+            o_mot = _grow_i32(o_mot, cap)
+            o_cnt = _grow_i64(o_cnt, cap)
+            o_best = _grow_f64(o_best, cap)
+        for j in range(n_motifs):
+            if cnt[j] > 0:
+                o_seq[n] = sidx
+                o_mot[n] = j
+                o_cnt[n] = cnt[j]
+                o_best[n] = best[j]
+                n += 1
+                cnt[j] = 0
+                best[j] = -np.inf
+    return o_seq[:n].copy(), o_mot[:n].copy(), o_cnt[:n].copy(), o_best[:n].copy()
+
+
+@numba.njit(nogil=True, cache=True)
+def dense_positions(codes, run, units, n_motifs, mat_flat, mat_off, mat_len):
+    """Direct tiled position scan when every placement passes threshold (e.g. ``p_cutoff=1``)."""
+    # Exact 2-pass count then fill avoids repeated reallocations
+    n = 0
+    for u in range(units.shape[0]):
+        a = units[u, 1]
+        rend = units[u, 2]
+        for j in range(n_motifs):
+            m = mat_len[j]
+            for i in range(a, rend):
+                if run[i] >= m:
+                    n += 2
+    o_seq = np.empty(n, dtype=np.int64)
+    o_mat = np.empty(n, dtype=np.int32)
+    o_pos = np.empty(n, dtype=np.int64)
+    o_score = np.empty(n, dtype=np.float64)
+    t = 0
+    for u in range(units.shape[0]):
+        sidx = units[u, 0]
+        a = units[u, 1]
+        rend = units[u, 2]
+        for j in range(n_motifs):
+            m = mat_len[j]
+            off_f = mat_off[j]
+            off_r = mat_off[n_motifs + j]
+            for i in range(a, rend):
+                if run[i] < m:
+                    continue
+                sf = 0.0
+                sr = 0.0
+                for c in range(m):
+                    base_c = codes[i + c]
+                    sf += mat_flat[off_f + c * 4 + base_c]
+                    sr += mat_flat[off_r + c * 4 + base_c]
+                o_seq[t] = sidx
+                o_mat[t] = j
+                o_pos[t] = i
+                o_score[t] = sf
+                t += 1
+                o_seq[t] = sidx
+                o_mat[t] = n_motifs + j
+                o_pos[t] = i
+                o_score[t] = sr
+                t += 1
+    return o_seq, o_mat, o_pos, o_score
+
+
+@numba.njit(nogil=True, cache=True)
 def dense_scores(codes, run, lo, hi, sel, mat_flat, mat_off, mat_len, out):
     """Score every placement starting in ``[lo, hi)`` for matrices ``sel``.
 
@@ -305,18 +433,84 @@ def dense_scores(codes, run, lo, hi, sel, mat_flat, mat_off, mat_len, out):
     ``i``, or NaN when the window runs past the sequence end or contains a
     non-ACGT character. Columns are summed left to right.
     """
-    for j in range(sel.shape[0]):
-        k = sel[j]
-        m = mat_len[k]
-        off = mat_off[k]
-        for i in range(lo, hi):
-            if run[i] < m:
-                out[j, i] = np.nan
-                continue
-            s = 0.0
-            for c in range(m):
-                s += mat_flat[off + c * 4 + codes[i + c]]
-            out[j, i] = s
+    tile = 2048
+    for t0 in range(lo, hi, tile):
+        t1 = min(t0 + tile, hi)
+        for j in range(sel.shape[0]):
+            k = sel[j]
+            m = mat_len[k]
+            off = mat_off[k]
+            for i in range(t0, t1):
+                if run[i] < m:
+                    out[j, i] = np.nan
+                    continue
+                s = 0.0
+                for c in range(m):
+                    s += mat_flat[off + c * 4 + codes[i + c]]
+                out[j, i] = s
+
+
+@numba.njit(nogil=True, cache=True)
+def dense_scores_best(codes, run, lo, hi, n_motifs, mat_flat, mat_off, mat_len, out_score, out_rev):
+    """Score both strands in one tiled pass, storing only the higher strand per placement.
+
+    Ties go to ``+`` (``out_rev[j, i] = 0``). Invalid placements get ``NaN``.
+    """
+    tile = 2048
+    for t0 in range(lo, hi, tile):
+        t1 = min(t0 + tile, hi)
+        for j in range(n_motifs):
+            m = mat_len[j]
+            off_f = mat_off[j]
+            off_r = mat_off[n_motifs + j]
+            for i in range(t0, t1):
+                if run[i] < m:
+                    out_score[j, i] = np.nan
+                    out_rev[j, i] = 0
+                    continue
+                sf = 0.0
+                sr = 0.0
+                for c in range(m):
+                    base_c = codes[i + c]
+                    sf += mat_flat[off_f + c * 4 + base_c]
+                    sr += mat_flat[off_r + c * 4 + base_c]
+                if sr > sf:
+                    out_score[j, i] = sr
+                    out_rev[j, i] = 1
+                else:
+                    out_score[j, i] = sf
+                    out_rev[j, i] = 0
+
+
+@numba.njit(nogil=True, cache=True)
+def collect_tracks_best(dense_score, dense_rev, offsets, n_motifs):
+    """Flatten ``dense_scores_best`` output into rows ordered by (seq, motif, start)."""
+    n = 0
+    for j in range(n_motifs):
+        for i in range(dense_score.shape[1]):
+            if not np.isnan(dense_score[j, i]):
+                n += 1
+    o_seq = np.empty(n, dtype=np.int64)
+    o_mot = np.empty(n, dtype=np.int64)
+    o_pos = np.empty(n, dtype=np.int64)
+    o_rev = np.empty(n, dtype=np.int8)
+    o_score = np.empty(n, dtype=np.float64)
+    t = 0
+    for s in range(offsets.shape[0] - 1):
+        a = offsets[s]
+        b = offsets[s + 1]
+        for j in range(n_motifs):
+            for i in range(a, b):
+                v = dense_score[j, i]
+                if np.isnan(v):
+                    continue
+                o_seq[t] = s
+                o_mot[t] = j
+                o_pos[t] = i - a
+                o_rev[t] = dense_rev[j, i]
+                o_score[t] = v
+                t += 1
+    return o_seq, o_mot, o_pos, o_rev, o_score
 
 
 @numba.njit(nogil=True, cache=True)
@@ -368,6 +562,13 @@ def collect_tracks(dense, offsets, n_motifs, row_rev, best):
 @numba.njit(nogil=True, cache=True)
 def _grow_i64(arr, cap):
     out = np.empty(cap, dtype=np.int64)
+    out[: arr.shape[0]] = arr
+    return out
+
+
+@numba.njit(nogil=True, cache=True)
+def _grow_u32(arr, cap):
+    out = np.empty(cap, dtype=np.uint32)
     out[: arr.shape[0]] = arr
     return out
 

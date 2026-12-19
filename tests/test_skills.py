@@ -32,8 +32,8 @@ def test_references_only_mention_real_api():
         names |= set(re.findall(r"\bmp\.([A-Za-z_]\w*)", path.read_text()))
         for ref in re.findall(r"`(references/[\w.-]+)`", path.read_text()):
             assert (SKILL / ref).is_file(), f"{path.name} points to missing {ref}"
-    missing = sorted(n for n in names if not hasattr(mp, n))
-    assert not missing, f"skill mentions mp.{missing} which moodspy does not export"
+    missing = sorted(n for n in names if not hasattr(mp, n) or n not in mp.__all__)
+    assert not missing, f"skill mentions mp.{missing} which moodspy does not export in __all__"
 
 
 def test_install(tmp_path, capsys):

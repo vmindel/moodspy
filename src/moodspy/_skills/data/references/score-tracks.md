@@ -14,7 +14,7 @@ tr = mp.motif_tracks(
 # columns: motif, seq, [chrom], start, end, strand, score, pvalue
 # attrs: background, p_cutoff, thresholds (pd.Series indexed by motif label)
 mp.write_bedgraph(tr, "out.{motif}.bedgraph", value="score" | "pvalue" | "neglog10p",
-                  anchor="center" | "start", motif=None)
+                  anchor="center" | "start", motif=None, precision=6)
 mp.select_motifs(motifs, ["CTCF", "KLF5"])          # list of Motif; KeyError on a miss
 mp.pvalues_from_scores(pwm_4xL, scores, background)  # p-values for any scores
 sc.tracks(seqs, strand="best", pvalues=True)         # Scanner method; seq is an integer index

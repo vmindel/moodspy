@@ -169,3 +169,44 @@ def test_threaded_tracks_equal_single_thread(rng):
         one = mp.Scanner(motifs, [0.3, 0.2, 0.2, 0.3], n_jobs=1).tracks(seqs, strand=strand)
         many = mp.Scanner(motifs, [0.3, 0.2, 0.2, 0.3], n_jobs=4).tracks(seqs, strand=strand)
         pd.testing.assert_frame_equal(one, many)
+
+
+def test_write_bedgraph_string_strand_and_edge_cases(tmp_path):
+    m = mp.create_motif("ACGTACGT", name="m1")
+    tr = mp.motif_tracks([m], ["AAACGTACGTAA"], n_jobs=1)
+    # Non-Categorical strand (e.g. reloaded from TSV) works
+    tr_str = tr.copy()
+    tr_str["strand"] = tr_str["strand"].astype(str)
+    out = mp.write_bedgraph(tr_str, tmp_path / "reloaded.bg")
+    assert len(out) == 1
+    assert len(pd.read_csv(out[0], sep="\t", header=None)) == len(tr)
+
+    # pvalue == 0.0 writes finite neglog10p (no inf) and non-negative 0.0 for pvalue
+    tr_zero = tr.iloc[:1].copy()
+    tr_zero["pvalue"] = 0.0
+    out_nl = mp.write_bedgraph(tr_zero, tmp_path / "zero_nl.bg", value="neglog10p")
+    val_nl = pd.read_csv(out_nl[0], sep="\t", header=None).iloc[0, 3]
+    assert np.isfinite(val_nl) and val_nl > 300
+
+    # Sanitised motif label collision raises ValueError instead of silently overwriting
+    row_a = tr.iloc[:1].copy()
+    row_a.attrs = {}
+    row_b = row_a.copy()
+    tr_col = pd.concat([row_a.assign(motif="A/B"), row_b.assign(motif="A_B")], ignore_index=True)
+    with pytest.raises(ValueError, match="collide"):
+        mp.write_bedgraph(tr_col, tmp_path / "{motif}.bg")
+
+    # Empty DataFrame with empty Categorical strand does not raise IndexError
+    empty_tr = pd.DataFrame({
+        "motif": pd.Categorical([], categories=[]),
+        "seq": pd.Categorical([], categories=[]),
+        "start": np.empty(0, dtype=np.int64),
+        "end": np.empty(0, dtype=np.int64),
+        "strand": pd.Categorical([], categories=[]),
+        "score": np.empty(0, dtype=np.float64),
+    })
+    assert mp.write_bedgraph(empty_tr, tmp_path / "empty.bg") == []
+
+    # Invalid p_cutoff is rejected even when pvalues=True
+    with pytest.raises(ValueError):
+        mp.motif_tracks([m], ["AAACGTACGTAA"], p_cutoff=1.5, pvalues=True)

@@ -189,12 +189,12 @@ print(bg.head(6).round(4))
 
 ```text
   klet    count  probability
-0    A  17843.0       0.2974
-1    C  12131.0       0.2022
-2    G  11988.0       0.1998
-3    T  18038.0       0.3006
-4   AA   5212.0       0.0872
-5   AC   3611.0       0.0604
+0    A  17863.0       0.2977
+1    C  11967.0       0.1994
+2    G  12044.0       0.2007
+3    T  18126.0       0.3021
+4   AA   5401.0       0.0903
+5   AC   3509.0       0.0587
 ```
 
 [`shuffle_sequences`][moodspy.shuffle_sequences] makes background sequences with the same
@@ -210,8 +210,8 @@ print("dinucleotide counts identical:", same)
 ```
 
 ```text
-GATATCCTCCATGCTCCACACTCCTTGGCATGAGTGTAGCAGTGCTGGTATGTATAATTT
-GTATCAGTGTGCCTACTATGGCATGTCAGTCTTATCTGAGCCATATTTGCTGGAACCCAT
+TCACCTAAGAAATTATTCTTGGTGATATCTCCCATTGTGAATAGCCGATGAGTGCCAGCC
+TGTATTAAAGAGCCCATAATGAAGTGCATCCTGCCAGTCCTCGATGGATGATTTTACCTC
 dinucleotide counts identical: True
 ```
 
@@ -232,10 +232,10 @@ print(f"{len(found)} of {len(truth)} implants recovered at p < 5e-5")
 
 ```text
     seq          motif  start  end strand        site
-0  seq0  MA0107.1_RELA    103  113      -  CGAAAGCCCC
-1  seq1  MA0107.1_RELA    116  126      -  GGAAATCCCC
-2  seq2  MA0107.1_RELA    128  138      +  GGGGATTTCC
-63 of 100 implants recovered at p < 5e-5
+0  seq0  MA0107.1_RELA     84   94      -  GGAAACTCCC
+1  seq1  MA0107.1_RELA    114  124      -  GGAAATTCAC
+2  seq2  MA0107.1_RELA    128  138      -  GGAAATCCCG
+64 of 100 implants recovered at p < 5e-5
 ```
 
 A third of the implants are missed because RELA (MA0107.1) comes from only 18 sites: its
@@ -254,9 +254,9 @@ print(pd.DataFrame({"implanted": n_pos.A1, "shuffled": n_ctl.A1}, index=[m.label
 
 ```text
                 implanted  shuffled
-MA0599.1_KLF5           3         5
-MA0107.1_RELA          88         6
-MA0137.3_STAT1          7         5
+MA0599.1_KLF5           2         6
+MA0107.1_RELA          84         3
+MA0137.3_STAT1          5         1
 ```
 
 [`mask_seqs`][moodspy.mask_seqs] and [`mask_ranges`][moodspy.mask_ranges] blank out a
@@ -270,8 +270,8 @@ print(masked[0][truth.start[0] - 3 : truth.end[0] + 3])
 ```
 
 ```text
-CGTCGAAAGCCCCCCA
-CGTNNNNNNNNNNCCA
+CGGGGAAACTCCCAGG
+CGGNNNNNNNNNNAGG
 ```
 
 ## Coming from universalmotif

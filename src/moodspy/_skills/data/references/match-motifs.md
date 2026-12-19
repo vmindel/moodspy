@@ -65,8 +65,8 @@ res.to_anndata()             # obs = sequences, var = motifs, X = matches, layer
 | subject | treated as |
 |---|---|
 | `"ACGT..."` (a str with no `/`, `\` or `.`) | one sequence named `seq0` |
-| str/Path to an existing `.fa/.fasta/.fna(.gz)` | sequences from the FASTA |
-| str/Path to an existing `.bed/.narrowPeak/.broadPeak` | regions (needs `genome`) |
+| str/Path to an existing `.fa/.fasta/.fna/.fas(.gz)` | sequences from the FASTA |
+| str/Path to an existing `.bed/.narrowPeak/.broadPeak/.gappedPeak(.gz)` | regions (needs `genome`) |
 | list / tuple / `pd.Series` of str | sequences |
 | list of `"chr1:100-200"` or `"chr1-100-200"` strings | regions (needs `genome`) |
 | `{name: seq}` dict | named sequences |

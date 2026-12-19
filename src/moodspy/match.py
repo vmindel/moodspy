@@ -66,6 +66,8 @@ class MotifMatches:
 
     def to_dataframe(self, assay: Literal["matches", "scores", "counts"] = "matches") -> pd.DataFrame:
         """Dense ``sequences x motifs`` DataFrame of one assay."""
+        if assay not in ("matches", "scores", "counts"):
+            raise ValueError(f"assay must be 'matches', 'scores' or 'counts', got {assay!r}")
         mat = getattr(self, assay)
         if mat is None:
             raise ValueError(f"{assay!r} not computed; rerun match_motifs with out='scores'")
@@ -79,16 +81,17 @@ class MotifMatches:
         """
         import anndata as ad
 
-        layers = {k: getattr(self, k) for k in ("scores", "counts") if getattr(self, k) is not None}
+        layers = {k: getattr(self, k).copy() for k in ("scores", "counts") if getattr(self, k) is not None}
         obs = self.sequences.copy()
         obs.index = obs.index.astype(str)
         var = self.motifs.copy()
+        var.index = var.index.astype(str)
         return ad.AnnData(
-            X=self.matches,
+            X=self.matches.copy(),
             obs=obs,
             var=var,
             layers=layers,
-            uns={"motif_matching": {"background": self.background, "p_cutoff": self.p_cutoff, **self.params}},
+            uns={"motif_matching": {"background": self.background.copy(), "p_cutoff": self.p_cutoff, **self.params}},
         )
 
 
@@ -116,8 +119,8 @@ def match_motifs(
     motifs
         A [`Motif`][moodspy.Motif], a list of them, a ``{label: matrix}``
         mapping, Biopython / pyjaspar motifs, or a path to a motif file
-        (JASPAR, MEME, HOMER, TRANSFAC). Count matrices are converted to
-        log-odds with ``pseudocount`` as in TFBSTools' ``toPWM``.
+        (JASPAR, PFM, MEME, HOMER, HOCOMOCO, TRANSFAC). Count matrices are
+        converted to log-odds with ``pseudocount`` as in TFBSTools' ``toPWM``.
     subject
         What to scan:
 
@@ -156,7 +159,7 @@ def match_motifs(
         [`Motif.log_odds`][moodspy.Motif.log_odds]). Results only differ from the default when
         the background is not uniform.
     n_jobs
-        Number of threads (default: all cores).
+        Number of threads (default: all allocated cores).
 
     Returns
     -------
@@ -167,10 +170,12 @@ def match_motifs(
     """
     if out not in ("matches", "scores", "positions"):
         raise ValueError("out must be 'matches', 'scores' or 'positions'")
-    seqs, frame = _load_subject(subject, genome)
-    if len(seqs) == 0:
-        raise ValueError("no sequences to scan")
-    background = _resolve_bg(bg, seqs, genome)
+    with _LazyGenome(genome) as g_handle:
+        seqs, frame = _load_subject(subject, g_handle)
+        if len(seqs) == 0:
+            raise ValueError("no sequences to scan")
+        encoded = encode_many(seqs) if isinstance(bg, str) and bg == "subject" else None
+        background = _resolve_bg(bg, seqs, g_handle, encoded=encoded)
     if w is None and motifmatchr_compat:
         w = 7  # motifmatchr's window, so scores keep its summation order
     scanner = Scanner(
@@ -193,20 +198,21 @@ def match_motifs(
     )
 
     if out == "positions":
-        hits = scanner.scan(seqs)
+        hits = scanner.scan(seqs, _encoded=encoded)
+        s_idx = hits["seq"].to_numpy()
         seq_names = frame.index.astype(str).to_numpy()
         res = pd.DataFrame(
             {
                 "motif": hits["motif"],
-                "seq": pd.Categorical.from_codes(hits["seq"].to_numpy(), categories=pd.unique(seq_names))
+                "seq": pd.Categorical.from_codes(s_idx, categories=pd.unique(seq_names))
                 if len(set(seq_names)) == len(seq_names)
-                else seq_names[hits["seq"].to_numpy()],
+                else seq_names[s_idx],
             }
         )
         if "chrom" in frame:
-            offs = frame["start"].to_numpy()[hits["seq"].to_numpy()]
-            chroms = frame["chrom"].astype(str).to_numpy()[hits["seq"].to_numpy()]
-            res["chrom"] = pd.Categorical(chroms)
+            offs = frame["start"].to_numpy()[s_idx]
+            chroms = pd.Categorical(frame["chrom"].astype(str))
+            res["chrom"] = pd.Categorical.from_codes(chroms.codes[s_idx], categories=chroms.categories)
             res["start"] = hits["start"].to_numpy() + offs
             res["end"] = hits["end"].to_numpy() + offs
         else:
@@ -217,7 +223,7 @@ def match_motifs(
         res.attrs.update(background=background, p_cutoff=p_cutoff, thresholds=motif_frame["threshold"])
         return res
 
-    counts, scores = scanner.summarize(seqs)
+    counts, scores = scanner.summarize(seqs, _encoded=encoded)
     matches = counts.astype(bool)
     result = MotifMatches(
         matches=matches,
@@ -234,18 +240,52 @@ def match_motifs(
 
 
 # ---------------------------------------------------------------------- input handling
-_FASTA_EXT = (".fa", ".fasta", ".fna", ".fas", ".fa.gz", ".fasta.gz", ".fna.gz")
-_BED_EXT = (".bed", ".narrowpeak", ".broadpeak", ".bed.gz")
+_FASTA_EXT = (".fa", ".fasta", ".fna", ".fas", ".fa.gz", ".fasta.gz", ".fna.gz", ".fas.gz")
+_BED_EXT = (
+    ".bed", ".narrowpeak", ".broadpeak", ".gappedpeak",
+    ".bed.gz", ".narrowpeak.gz", ".broadpeak.gz", ".gappedpeak.gz",
+)
+
+
+class _LazyGenome:
+    """Open ``_Genome`` at most once, only if regions or ``bg='genome'`` need it."""
+
+    def __init__(self, genome: Any):
+        self._raw = genome
+        self._handle: _Genome | None = None
+
+    @property
+    def has_genome(self) -> bool:
+        return self._raw is not None
+
+    def get(self) -> _Genome:
+        if self._raw is None:
+            raise ValueError("genomic regions given: pass genome= (FASTA path or genome object)")
+        if self._handle is None:
+            self._handle = self._raw if isinstance(self._raw, _Genome) else _Genome(self._raw)
+        return self._handle
+
+    def close(self) -> None:
+        if self._handle is not None and not isinstance(self._raw, _Genome):
+            self._handle.close()
+            self._handle = None
+
+    def __enter__(self) -> _LazyGenome:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def _load_subject(subject: Any, genome: Any) -> tuple[list[str], pd.DataFrame]:
     """Return (sequences, per-sequence DataFrame)."""
+    has_genome = genome.has_genome if isinstance(genome, _LazyGenome) else genome is not None
     if isinstance(subject, os.PathLike) or (isinstance(subject, str) and os.path.isfile(subject)):
         path = os.fspath(subject)
         low = path.lower()
         if low.endswith(_BED_EXT):
             return _load_regions(regions_frame(path), genome)
-        if low.endswith(_FASTA_EXT) or genome is None:
+        if low.endswith(_FASTA_EXT) or not has_genome:
             subject = read_fasta(path)
         else:
             return _load_regions(regions_frame(path), genome)
@@ -275,25 +315,45 @@ def _load_subject(subject: Any, genome: Any) -> tuple[list[str], pd.DataFrame]:
 
 
 def _load_regions(frame: pd.DataFrame, genome: Any) -> tuple[list[str], pd.DataFrame]:
-    if genome is None:
+    if isinstance(genome, _LazyGenome):
+        g = genome.get()
+        seqs = g.fetch_many(frame["chrom"], frame["start"], frame["end"])
+    elif genome is None:
         raise ValueError("genomic regions given: pass genome= (FASTA path or genome object)")
-    g = _Genome(genome)
-    seqs = g.fetch_many(frame["chrom"], frame["start"], frame["end"])
+    elif isinstance(genome, _Genome):
+        seqs = genome.fetch_many(frame["chrom"], frame["start"], frame["end"])
+    else:
+        with _Genome(genome) as g:
+            seqs = g.fetch_many(frame["chrom"], frame["start"], frame["end"])
     frame = frame.copy()
     frame.index = frame.index.astype(str).rename("seq")
     return seqs, frame
 
 
-def _resolve_bg(bg: Any, seqs: list[str], genome: Any) -> np.ndarray:
+def _resolve_bg(
+    bg: Any,
+    seqs: list[str],
+    genome: Any,
+    encoded: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
     if isinstance(bg, str):
         if bg == "even":
             return np.full(4, 0.25)
         if bg == "subject":
-            counts = base_counts(encode_many(seqs)[0])
+            codes = encoded[0] if encoded is not None else encode_many(seqs)[0]
+            counts = base_counts(codes)
         elif bg == "genome":
-            if genome is None:
+            if isinstance(genome, _LazyGenome):
+                if not genome.has_genome:
+                    raise ValueError("bg='genome' requires a genome")
+                counts = genome.get().base_counts()
+            elif genome is None:
                 raise ValueError("bg='genome' requires a genome")
-            counts = _Genome(genome).base_counts()
+            elif isinstance(genome, _Genome):
+                counts = genome.base_counts()
+            else:
+                with _Genome(genome) as g:
+                    counts = g.base_counts()
         else:
             raise ValueError("bg must be 'subject', 'genome', 'even' or 4 frequencies")
         if counts.sum() == 0:

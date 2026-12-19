@@ -1,8 +1,8 @@
 # Thresholds and background (moodspy.thresholds)
 
 ```python
-mp.threshold_from_p(pwm, p, background=None, precision=2000.0)        # pwm (4, L) log-odds -> float
-mp.thresholds_from_p(list_of_pwms, p, background=None, n_jobs=1)      # np.ndarray
+mp.threshold_from_p(pwm, p, background=None, precision=2000.0)        # pwm (4, L) log-odds or Motif -> float
+mp.thresholds_from_p(list_of_pwms, p, background=None, precision=2000.0, n_jobs=1)  # np.ndarray; n_jobs=None/-1 -> allocated cores
 res.motifs["threshold"]                                               # what match_motifs used
 ```
 
@@ -20,10 +20,11 @@ the lowest grid score whose upper tail is ≤ p. A hit is `score >= threshold`.
   `max_score - min_delta / 2`, so only the best word passes. If p is near 1,
   almost everything passes.
 - **`p_cutoff=1` disables the threshold.** It is set 1 below the lowest
-  possible score, so every placement is a hit. Use it with `out="scores"` to
-  get each sequence's best score over all placements and strands, e.g. for
-  short windows around known sites. `counts` then equals
-  `2 × (len - motif_len + 1)` for N-free sequences. Avoid
+  possible score, so every placement is a hit (and with `w=None`, skips
+  lookup-table construction using a direct dense kernel). Use it with
+  `out="scores"` to get each sequence's best score over all placements
+  and strands, e.g. for short windows around known sites. `counts` then
+  equals `2 × (len - motif_len + 1)` for N-free sequences. Avoid
   `out="positions"` with it on long inputs, since it returns every
   placement.
 - The pwm passed to `threshold_from_p` must already be log-odds against the

@@ -11,7 +11,7 @@ usage: moodspy scan [-h] -m MOTIFS (-s SEQUENCES | -r REGIONS) [-g GENOME]
 
 | option | meaning |
 |---|---|
-| `-m, --motifs` | motif file (JASPAR, MEME, HOMER, TRANSFAC, PFM) |
+| `-m, --motifs` | motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM; `.gz` supported) |
 | `-s, --sequences` | FASTA file of sequences to scan |
 | `-r, --regions` | BED file of regions (requires `--genome`) |
 | `-g, --genome` | genome FASTA |
@@ -21,7 +21,7 @@ usage: moodspy scan [-h] -m MOTIFS (-s SEQUENCES | -r REGIONS) [-g GENOME]
 | `-w, --window` | lookup window size, 1-12 (affects speed, not the hits; default: automatic) |
 | `--pseudocount` | pseudocount for count matrices (default 0.8) |
 | `--motifmatchr-compat` | reproduce motifmatchr scores exactly |
-| `-j, --jobs` | threads (default: all cores) |
+| `-j, --jobs` | threads (default: all allocated cores, respecting CPU affinity) |
 | `-o, --output` | output TSV (default: stdout) |
 
 ```bash

@@ -1,6 +1,6 @@
 ---
 name: moodspy
-description: Use for any task involving the moodspy library — PWM / transcription-factor motif matching in Python (a rewrite of MOODS with a motifmatchr-style API, plus a port of universalmotif). Triggers on scanning sequences, peaks, BED files or a genome FASTA for motif hits; motif x peak matrices for chromVAR-style or scATAC analysis; hit positions; per-position score / p-value tracks along peaks and bedGraph export; p-value thresholds; reading or writing JASPAR, MEME, HOMER or TRANSFAC motifs; backgrounds; comparing, merging, clustering, trimming or plotting motifs (logos, Tomtom-style matching against a database); k-mer backgrounds, shuffled or simulated sequences, implanting motifs; porting R motifmatchr, universalmotif or MOODS-python code. This is a router skill — read the relevant file under references/ before writing moodspy code.
+description: Use for any task involving the moodspy library — PWM / transcription-factor motif matching in Python (a rewrite of MOODS with a motifmatchr-style API, plus a port of universalmotif). Triggers on scanning sequences, peaks, BED files or a genome FASTA for motif hits; motif x peak matrices for chromVAR-style or scATAC analysis; hit positions; per-position score / p-value tracks along peaks and bedGraph export; p-value thresholds; reading or writing JASPAR, MEME, HOMER, HOCOMOCO or TRANSFAC motifs; backgrounds; comparing, merging, clustering, trimming or plotting motifs (logos, Tomtom-style matching against a database); k-mer backgrounds, shuffled or simulated sequences, implanting motifs; porting R motifmatchr, universalmotif or MOODS-python code. This is a router skill — read the relevant file under references/ before writing moodspy code.
 ---
 
 # moodspy
@@ -52,6 +52,7 @@ random sample of sequences by brute force and compares the hits with
 - Results are SciPy CSR matrices (`matches` bool, `counts` int32,
   `scores` float64) with rows = sequences and columns = motifs. Positions
   come back as one long pandas DataFrame.
-- `n_jobs=None` uses every core. Pass `n_jobs=1` inside multiprocessing,
-  dask or joblib workers. The first call in a fresh environment compiles
-  numba kernels, which takes a few seconds and is cached on disk afterwards.
+- `n_jobs=None` uses all allocated cores (respecting `os.sched_getaffinity`
+  on HPC/container jobs). Pass `n_jobs=1` inside multiprocessing, dask or
+  joblib workers. The first call in a fresh environment compiles numba
+  kernels, which takes a few seconds and is cached on disk afterwards.

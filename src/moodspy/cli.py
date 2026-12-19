@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     s = sub.add_parser("scan", help="scan sequences or genomic regions for motifs")
-    s.add_argument("-m", "--motifs", required=True, help="motif file (JASPAR, MEME, HOMER, TRANSFAC, PFM)")
+    s.add_argument("-m", "--motifs", required=True, help="motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM)")
     src = s.add_mutually_exclusive_group(required=True)
     src.add_argument("-s", "--sequences", help="FASTA file of sequences to scan")
     src.add_argument("-r", "--regions", help="BED file of regions (requires --genome)")
@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Score motifs at every position of sequences or regions, for plotting "
         "motif affinity along peaks as a track. Writes a long TSV, or one bedGraph per motif.",
     )
-    t.add_argument("-m", "--motifs", required=True, help="motif file (JASPAR, MEME, HOMER, TRANSFAC, PFM)")
+    t.add_argument("-m", "--motifs", required=True, help="motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM)")
     t.add_argument("--select", help="comma-separated motif labels, IDs or names to keep (default: all)")
     src = t.add_mutually_exclusive_group(required=True)
     src.add_argument("-s", "--sequences", help="FASTA file of sequences to score")

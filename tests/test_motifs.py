@@ -84,3 +84,48 @@ def test_biopython_like_object():
 
     (m,) = as_motif_list([Fake()])
     assert m.label == "MA9_FAKE" and m.kind == "counts"
+
+
+def test_motif_labels_collision_unique():
+    from moodspy.motifs import motif_labels
+
+    m = np.ones((4, 4))
+    mots = [mp.Motif(m, id="X"), mp.Motif(m, id="X"), mp.Motif(m, id="X.1"), mp.Motif(m, id="X")]
+    labs = motif_labels(mots)
+    assert len(labs) == len(set(labs)) == 4
+    sc = mp.Scanner(mots, p_cutoff=1.0, n_jobs=1)
+    assert len(sc.scan(["ACGTACGT"])) > 0
+
+
+def test_motif_numerical_and_validation_edge_cases():
+    # Zero-sum column at pseudocount=0 falls back to uniform (no NaN)
+    z = mp.Motif.from_counts([[10, 0], [0, 0], [0, 0], [0, 0]])
+    p = z.probabilities(pseudocount=0.0)
+    assert np.isfinite(p).all()
+    np.testing.assert_allclose(p[:, 1], 0.25)
+
+    # Extreme log-odds probabilities use log-sum-exp (no overflow/underflow NaN)
+    hi = mp.Motif.from_log_odds(np.array([[2000.0, -2000.0], [0.0, -2000.0], [0.0, -2000.0], [0.0, -2000.0]]))
+    hp = hi.probabilities()
+    assert np.isfinite(hp).all()
+    np.testing.assert_allclose(hp.sum(axis=0), 1.0)
+
+    # Case-insensitive mapping and single DataFrame in as_motif_list
+    m_low = mp.Motif({"a": [1, 0], "c": [0, 1], "g": [0, 0], "t": [0, 0]})
+    assert m_low.consensus == "AC"
+    df = pd.DataFrame(np.ones((3, 4)), columns=list("ACGT"))
+    (m_df,) = as_motif_list(df)
+    assert m_df.length == 3
+
+    # nsites=0 on probability motif falls back to DEFAULT_NSITES (does not wipe to uniform)
+    p_ns0 = mp.Motif.from_probabilities([[0.9, 0.1], [0.1, 0.9], [0.0, 0.0], [0.0, 0.0]], nsites=0.0)
+    assert p_ns0.probabilities()[0, 0] > 0.8
+
+    # Invalid log_base, nsites, pseudocount
+    for bad_lb in (0.0, -2.0, 1.0, np.nan, np.inf):
+        with pytest.raises(ValueError):
+            mp.Motif(np.ones((4, 2)), log_base=bad_lb)
+    with pytest.raises(ValueError):
+        mp.Motif(np.ones((4, 2)), nsites=-1)
+    with pytest.raises(ValueError):
+        mp.Motif(np.ones((4, 2))).probabilities(pseudocount=-0.1)

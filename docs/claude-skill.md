@@ -37,6 +37,7 @@ almost no context until it's used.
 | file | covers |
 |---|---|
 | `references/match-motifs.md` | inputs, `out=` modes, the result object, positions DataFrame |
+| `references/score-tracks.md` | per-position score / p-value tracks, `motif_tracks`, `write_bedgraph`, `moodspy track` |
 | `references/genomes-regions.md` | coordinates, BED, chromosome names, FASTA readers |
 | `references/single-cell-atac.md` | AnnData input, `varm` annotation, per-cell counts |
 | `references/motifs-io.md` | matrix kinds, pseudocounts, labels, file formats |

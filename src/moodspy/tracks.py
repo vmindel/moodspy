@@ -9,7 +9,9 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
-from .match import BackgroundSpec, _load_subject, _resolve_bg
+from ._alphabet import encode_many
+from .hits import _strand_reverse
+from .match import BackgroundSpec, _LazyGenome, _load_subject, _resolve_bg
 from .motifs import DEFAULT_PSEUDOCOUNT, Motif, as_motif_list, motif_labels
 from .scanner import Scanner
 
@@ -113,15 +115,18 @@ def motif_tracks(
     """
     if select is not None:
         motifs = select_motifs(motifs, select)
-    seqs, frame = _load_subject(subject, genome)
-    if len(seqs) == 0:
-        raise ValueError("no sequences to score")
-    background = _resolve_bg(bg, seqs, genome)
+    with _LazyGenome(genome) as g_handle:
+        seqs, frame = _load_subject(subject, g_handle)
+        if len(seqs) == 0:
+            raise ValueError("no sequences to score")
+        encoded = encode_many(seqs) if isinstance(bg, str) and bg == "subject" else None
+        background = _resolve_bg(bg, seqs, g_handle, encoded=encoded)
     scanner = Scanner(
         motifs, background, p_cutoff, pseudocount=pseudocount,
         motifmatchr_compat=motifmatchr_compat, n_jobs=n_jobs,
+        _precompute_tails=pvalues,
     )
-    tr = scanner.tracks(seqs, strand=strand, pvalues=pvalues)
+    tr = scanner.tracks(seqs, strand=strand, pvalues=pvalues, _encoded=encoded)
     s_idx = tr["seq"].to_numpy()
     names = frame.index.astype(str).to_numpy()
     res = pd.DataFrame({"motif": tr["motif"]})
@@ -202,7 +207,10 @@ def write_bedgraph(
     if value != "score" and "pvalue" not in tracks:
         raise ValueError("tracks have no pvalue column; rerun motif_tracks with pvalues=True")
     path = os.fspath(path)
-    labels = [str(m) for m in pd.unique(tracks["motif"].astype(str))]
+    if tracks["motif"].isna().any():
+        raise ValueError("tracks['motif'] contains missing (NaN/None) values")
+    motif_str = tracks["motif"].astype(str)
+    labels = [str(m) for m in pd.unique(motif_str)]
     if motif is not None:
         if motif not in labels:
             raise KeyError(f"motif {motif!r} not in tracks (have {labels[:5]}...)")
@@ -211,41 +219,89 @@ def write_bedgraph(
         raise ValueError(
             f"tracks hold {len(labels)} motifs; pass motif= or put '{{motif}}' in the path"
         )
+    if len(labels) > 1:
+        dests = [path.replace("{motif}", _safe(lab)) for lab in labels]
+        if len(set(dests)) != len(dests):
+            raise ValueError(
+                "sanitised motif labels collide on the same bedGraph output filename; "
+                "write motifs individually with motif="
+            )
     chrom_col = "chrom" if "chrom" in tracks else "seq"
-    motif_cat = pd.Categorical(tracks["motif"].astype(str)) if not isinstance(
-        tracks["motif"].dtype, pd.CategoricalDtype) else tracks["motif"].array
-    chrom_cat = pd.Categorical(tracks[chrom_col])
-    # bedGraph tools want chromosomes in byte order
-    chrom_rank = np.argsort(np.argsort(np.asarray(chrom_cat.categories.astype(str)), kind="stable"))
+    # Fast code lookup when categorical categories stringify uniquely; else use string Categorical
+    if isinstance(tracks["motif"].dtype, pd.CategoricalDtype):
+        cats_str = [str(c) for c in tracks["motif"].cat.categories]
+        if len(set(cats_str)) == len(cats_str):
+            motif_codes = np.asarray(tracks["motif"].cat.codes, dtype=np.int64)
+            motif_cat_map = {c: idx for idx, c in enumerate(cats_str)}
+        else:
+            mc = pd.Categorical(motif_str)
+            motif_codes = np.asarray(mc.codes, dtype=np.int64)
+            motif_cat_map = {str(c): idx for idx, c in enumerate(mc.categories)}
+    else:
+        mc = pd.Categorical(motif_str)
+        motif_codes = np.asarray(mc.codes, dtype=np.int64)
+        motif_cat_map = {str(c): idx for idx, c in enumerate(mc.categories)}
+    start_all = tracks["start"].to_numpy(dtype=np.int64)
+    end_all = tracks["end"].to_numpy(dtype=np.int64)
     written = []
     for lab in labels:
-        rows = np.flatnonzero(motif_cat.codes == list(motif_cat.categories).index(lab))
-        start = tracks["start"].to_numpy()[rows]
-        pos = start + (tracks["end"].to_numpy()[rows] - start) // 2 if anchor == "center" else start
+        rows = np.flatnonzero(motif_codes == motif_cat_map[lab])
+        sub_chrom = tracks[chrom_col].iloc[rows]
+        if sub_chrom.isna().any():
+            raise ValueError(f"tracks[{chrom_col!r}] contains missing (NaN/None) values")
+        chrom_cat = pd.Categorical(sub_chrom.astype(str))
+        chrom_codes = np.asarray(chrom_cat.codes, dtype=np.int64)
+        chrom_names_cat = np.asarray(chrom_cat.categories.astype(str))
+        # bedGraph tools want chromosomes in byte order
+        chrom_rank = np.argsort(np.argsort(chrom_names_cat, kind="stable"))
+        start = start_all[rows]
+        pos = start + (end_all[rows] - start) // 2 if anchor == "center" else start
         # lower p is better: collapse strands on -p, then transform back
-        v = tracks["score"].to_numpy()[rows] if value == "score" else -tracks["pvalue"].to_numpy()[rows]
-        chrom = chrom_rank[chrom_cat.codes[rows]].astype(np.int64)
-        rev = (np.asarray(tracks["strand"].array.codes)[rows] if "strand" in tracks
-               else np.zeros(rows.size, dtype=np.int8)).astype(np.int64)
-        key = chrom * (int(pos.max(initial=0)) + 1) + pos
-        order = np.argsort(key * 2 + rev, kind="stable")
-        key, v, kr = key[order], v[order], (key * 2 + rev)[order]
+        if value == "score":
+            v = tracks["score"].to_numpy(dtype=np.float64)[rows]
+        else:
+            raw_p = tracks["pvalue"].to_numpy(dtype=np.float64)[rows]
+            if (raw_p < 0).any():
+                raise ValueError(f"tracks contain negative p-values for motif {lab!r}")
+            v = -raw_p
+        if np.isnan(v).any():
+            raise ValueError(f"tracks contain NaN values for motif {lab!r}")
+        chrom = chrom_rank[chrom_codes].astype(np.int64)
+        rev = (
+            _strand_reverse(tracks["strand"].iloc[rows]).astype(np.int8)
+            if "strand" in tracks
+            else np.zeros(rows.size, dtype=np.int8)
+        )
+        order = np.lexsort((rev, pos, chrom))
+        c_ord = chrom[order]
+        p_ord = pos[order]
+        r_ord = rev[order]
+        v_ord = v[order]
         # the same base and strand twice can only come from overlapping regions
-        dup = np.flatnonzero(kr[1:] == kr[:-1])
-        if dup.size:
-            i = order[dup[0]]
-            raise ValueError(
-                f"overlapping regions give {chrom_cat[rows[i]]}:{pos[i]} more than one value; "
-                "merge overlapping peaks first (e.g. bedtools merge)"
-            )
-        first = np.r_[0, np.flatnonzero(key[1:] != key[:-1]) + 1] if key.size else np.zeros(0, np.int64)
-        best = np.maximum.reduceat(v, first) if key.size else v
+        if order.size > 1:
+            same_pos = (c_ord[1:] == c_ord[:-1]) & (p_ord[1:] == p_ord[:-1])
+            same_both = same_pos & (r_ord[1:] == r_ord[:-1])
+            dup = np.flatnonzero(same_both)
+            if dup.size:
+                i = order[dup[0]]
+                raise ValueError(
+                    f"overlapping regions give {chrom_names_cat[chrom_codes[i]]}:{pos[i]} "
+                    "more than one value; merge overlapping peaks first (e.g. bedtools merge)"
+                )
+            first = np.r_[0, np.flatnonzero(~same_pos) + 1]
+        elif order.size == 1:
+            first = np.zeros(1, dtype=np.int64)
+        else:
+            first = np.zeros(0, dtype=np.int64)
+        best = np.maximum.reduceat(v_ord, first) if first.size else v_ord
         if value == "pvalue":
-            best = -best
+            best = np.where(best == 0.0, 0.0, -best)
         elif value == "neglog10p":
-            best = -np.log10(-best)
-        base = pos[order][first]
-        names = np.asarray(chrom_cat.categories.astype(str))[chrom_cat.codes[rows][order][first]]
+            pvals = np.maximum(-best, np.finfo(np.float64).tiny)
+            best = -np.log10(pvals)
+            best = np.where(best == 0.0, 0.0, best)
+        base = p_ord[first]
+        names = chrom_names_cat[chrom_codes[order][first]]
         out = pd.DataFrame({"chrom": names, "start": base, "end": base + 1, "value": best})
         dest = path.replace("{motif}", _safe(lab))
         out.to_csv(dest, sep="\t", header=False, index=False, float_format=f"%.{precision}g")

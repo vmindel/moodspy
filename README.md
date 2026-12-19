@@ -103,8 +103,8 @@ mp.match_motifs(motifs, {"enhancer1": "ACGT..."})        # named
 mp.match_motifs(motifs, "sequences.fa")                  # FASTA (gzip ok)
 ```
 
-scATAC peak matrices can be passed directly. Their `var_names` must look like `chr1:100-600`
-or `chr1-100-600`:
+scATAC peak matrices can be passed directly. Their `var_names` must look like `chr1:100-600`,
+`chr1-100-600` or `chr1_100_600`:
 
 ```python
 res = mp.match_motifs(motifs, adata, genome="hg38.fa")
@@ -196,7 +196,7 @@ mp.get_bkg(seqs, k=[1, 2, 3], meme_file="bg.txt")      # k-let frequencies, MEME
 control = mp.shuffle_sequences(seqs, k=2)              # exact dinucleotide-preserving shuffle
 fake = mp.create_sequences(1000, 500, mp.get_bkg(seqs, k=2))
 pos, truth = mp.implant_motifs(motifs[:3], fake, n_per_seq=1, centre_bias=4)
-mp.mask_ranges(seqs, hits)                      # blank out known sites before rescanning
+mp.mask_ranges(seqs, seq_hits)                  # blank out known sites (within-sequence coords)
 ```
 
 Scores, p-values, merged motifs, clusters and backgrounds match universalmotif 1.31 to

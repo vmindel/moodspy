@@ -25,20 +25,23 @@ scanning many batches with the same motifs and background.
 
 ## Speed knobs
 
-- **Threads**: `n_jobs=None` uses all cores, through Python threads running
-  nogil numba kernels. Sequences over 1 Mb are split into overlapping
-  pieces, so a single chromosome also parallelises. Inside
-  multiprocessing, joblib or dask workers, set `n_jobs=1` to avoid
-  oversubscription.
+- **Threads**: `n_jobs=None` (or `<= 0`) uses all allocated cores
+  (respecting `os.sched_getaffinity` on LSF/Slurm/containers), through
+  Python threads running nogil numba kernels. Sequences over 1 Mb are
+  split into overlapping pieces, so a single chromosome also
+  parallelises. Inside multiprocessing, joblib or dask workers, set
+  `n_jobs=1` to avoid oversubscription.
 - **`w`** (1–12) changes speed and memory, never **which hits** are found.
   Scores may differ by ~1e-15 because the summation order changes, so
   compare positions exactly and scores with a tolerance. The
   table holds `4**w` entries times candidate motifs. The default
   `w=None` picks it per call from the total sequence length: 7 below
   1 Mb, 9 below 100 Mb, 10 above, reduced if the table would exceed
-  256 MB. Tables are built on first use and cached on the Scanner. Set
-  `w` only to pin memory or to compare runs. `match_motifs` uses 7 when
-  `motifmatchr_compat=True`.
+  256 MB. Tables are built on first use and cached on the Scanner
+  (thread-safe). When `p_cutoff=1` and `w=None`, scanning bypasses
+  lookup-table construction and uses a direct tiled dense kernel. Masked
+  `N` runs skip table lookups directly. Set `w` only to pin memory or to
+  compare runs. `match_motifs` uses 7 when `motifmatchr_compat=True`.
 - **First call compiles** the numba kernels, which takes a few seconds. They
   are cached in `__pycache__` next to the installed package, or in a
   user-wide cache directory when that is read-only. `NUMBA_CACHE_DIR`

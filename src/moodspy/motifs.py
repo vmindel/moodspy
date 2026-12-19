@@ -75,8 +75,17 @@ class Motif:
         self.name = str(name) if name is not None else ""
         self.id = str(id) if id is not None else None
         self.kind: MatrixKind = kind
-        self.nsites = None if nsites is None else float(nsites)
-        self.log_base = float(log_base)
+        if nsites is not None:
+            ns = float(nsites)
+            if not np.isfinite(ns) or ns < 0:
+                raise ValueError(f"nsites must be finite and non-negative, got {nsites}")
+            self.nsites: float | None = ns
+        else:
+            self.nsites = None
+        lb = float(log_base)
+        if not np.isfinite(lb) or lb <= 0.0 or lb == 1.0:
+            raise ValueError(f"log_base must be finite, positive and != 1, got {log_base}")
+        self.log_base = lb
         self.background = _UNIFORM.copy() if background is None else check_background(background)
         self.meta = dict(meta or {})
         self._label: str | None = None
@@ -150,14 +159,19 @@ class Motif:
         For counts this is TFBSTools' ``toPWM(type="prob")``:
         ``(n + 0.25 * pseudocount) / (N + pseudocount)`` per column.
         """
+        pc = float(pseudocount)
+        if not np.isfinite(pc) or pc < 0.0:
+            raise ValueError(f"pseudocount must be finite and non-negative, got {pseudocount}")
         if self.kind == "counts":
-            return _smooth(self.matrix, pseudocount)
+            return _smooth(self.matrix, pc)
         if self.kind == "probability":
-            nsites = self.nsites or DEFAULT_NSITES
+            nsites = self.nsites if (self.nsites is not None and self.nsites > 0) else DEFAULT_NSITES
             colsum = self.matrix.sum(axis=0, keepdims=True)
             colsum[colsum == 0] = 1.0
-            return _smooth(self.matrix / colsum * nsites, pseudocount)
-        p = self.background[:, None] * np.power(self.log_base, self.matrix)
+            return _smooth(self.matrix / colsum * nsites, pc)
+        log_p = np.log(self.background)[:, None] + self.matrix * np.log(self.log_base)
+        log_p = log_p - log_p.max(axis=0, keepdims=True)
+        p = np.exp(log_p)
         return p / p.sum(axis=0, keepdims=True)
 
     def log_odds(
@@ -178,21 +192,24 @@ class Motif:
         wrong sign (``log2(p * bg / 0.0625)`` instead of ``log2(p / bg)``
         for count matrices). It is identical for a uniform background.
         """
+        lb = float(log_base)
+        if not np.isfinite(lb) or lb <= 0.0 or lb == 1.0:
+            raise ValueError(f"log_base must be finite, positive and != 1, got {log_base}")
         bg = _UNIFORM if background is None else check_background(background)
         if self.kind == "log-odds":
             shift = (np.log(self.background) - np.log(bg)) / np.log(self.log_base)
             sign = -1.0 if motifmatchr_compat else 1.0
             out = self.matrix + sign * shift[:, None]
-            return out * (np.log(self.log_base) / np.log(log_base))
+            return out * (np.log(self.log_base) / np.log(lb))
         p = self.probabilities(pseudocount)
         if motifmatchr_compat:
             # Same operations, in the same order, as TFBSTools::toPWM followed
             # by motifmatchr:::convert_pwm, so thresholds round identically.
             out = np.log2(p / 0.25) - (np.log2(0.25) - np.log2(bg))[:, None]
-            return out if log_base == 2.0 else out * (np.log(2.0) / np.log(log_base))
-        if log_base == 2.0:
+            return out if lb == 2.0 else out * (np.log(2.0) / np.log(lb))
+        if lb == 2.0:
             return np.log2(p / bg[:, None])
-        return np.log(p / bg[:, None]) / np.log(log_base)
+        return np.log(p / bg[:, None]) / np.log(lb)
 
     def reverse_complement(self) -> Motif:
         out = self.copy()
@@ -217,12 +234,18 @@ class Motif:
 
 
 def _smooth(counts: np.ndarray, pseudocount: float) -> np.ndarray:
-    return (counts + 0.25 * pseudocount) / (counts.sum(axis=0, keepdims=True) + pseudocount)
+    denom = counts.sum(axis=0, keepdims=True) + pseudocount
+    safe = np.where(denom > 0, denom, 1.0)
+    return np.where(denom > 0, (counts + 0.25 * pseudocount) / safe, 0.25)
 
 
 def _as_4xl(matrix: Any) -> np.ndarray:
     if isinstance(matrix, Mapping):
-        matrix = [matrix[b] for b in ALPHABET]
+        upper = {str(k).upper(): v for k, v in matrix.items()}
+        missing = set(ALPHABET) - set(upper)
+        if missing:
+            raise ValueError(f"motif mapping is missing nucleotides {sorted(missing)}")
+        matrix = [upper[b] for b in ALPHABET]
     if hasattr(matrix, "loc") and hasattr(matrix, "columns"):  # pandas DataFrame
         cols = [str(c).upper() for c in matrix.columns]
         if set(ALPHABET) <= set(cols):
@@ -303,6 +326,8 @@ def as_motif_list(motifs: Any) -> list[Motif]:
         return [as_motif(motifs)]
     if isinstance(motifs, np.ndarray) and motifs.ndim == 2:
         return [as_motif(motifs, "motif_0")]
+    if hasattr(motifs, "loc") and hasattr(motifs, "columns") and getattr(motifs, "ndim", 0) == 2:
+        return [as_motif(motifs, "motif_0")]
     if isinstance(motifs, Mapping):
         out = []
         for key, value in motifs.items():
@@ -322,13 +347,20 @@ def as_motif_list(motifs: Any) -> list[Motif]:
 
 def motif_labels(motifs: list[Motif]) -> list[str]:
     """Unique labels for a list of motifs (duplicates get ``.1``, ``.2``...)."""
-    labels, seen = [], {}
+    labels: list[str] = []
+    used: set[str] = set()
+    counts: dict[str, int] = {}
     for i, m in enumerate(motifs):
-        lab = m.label or f"motif_{i}"
-        if lab in seen:
-            seen[lab] += 1
-            lab = f"{lab}.{seen[lab]}"
+        base = m.label or f"motif_{i}"
+        if base not in used:
+            lab = base
+            counts.setdefault(base, 0)
         else:
-            seen[lab] = 0
+            n = counts.get(base, 0) + 1
+            while f"{base}.{n}" in used:
+                n += 1
+            counts[base] = n
+            lab = f"{base}.{n}"
+        used.add(lab)
         labels.append(lab)
     return labels

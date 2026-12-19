@@ -12,7 +12,7 @@ From a clone:
 ```bash
 git clone https://github.com/vmindel/moodspy
 cd moodspy
-pip install -e ".[test]"      # + pytest and anndata
+pip install -e ".[test]"      # + pytest, anndata and matplotlib
 pytest
 ```
 
@@ -21,6 +21,7 @@ Optional dependencies:
 | package | for |
 |---|---|
 | `anndata` | `MotifMatches.to_anndata()` and AnnData input |
+| `matplotlib` | `moodspy.plotting` (`plot_logo`, `view_motifs`, `plot_motif_tree`) |
 | `pysam` or `pyfaidx` | reading bgzip-compressed genomes |
 | `pyjaspar` | fetching JASPAR motifs from Python |
 

@@ -90,3 +90,54 @@ def test_motif_table():
     assert list(t.index) == ["MA0599.1_KLF5", "MA0107.1_RELA", "MA0137.3_STAT1"]
     assert {"ic", "mean_ic", "consensus", "nsites"} <= set(t.columns)
     assert t.loc["MA0107.1_RELA", "consensus"] == "GGGRATTTCC"
+
+
+def test_ppm_rejects_negative_pseudocount():
+    m = mp.Motif.from_counts([[3, 0], [1, 4], [0, 0], [0, 0]])
+    with pytest.raises(ValueError, match="pseudocount"):
+        ppm(m, pseudocount=-0.5)
+
+
+def test_ic_clamped_for_colsum_above_one():
+    m = mp.Motif.from_probabilities(np.full((4, 3), 0.2502))
+    assert (mp.icm(m) >= 0.0).all()
+    assert (mp.motif_ic(m) >= 0.0).all()
+
+
+def test_create_motif_rejects_bool():
+    with pytest.raises(TypeError):
+        mp.create_motif(True)
+    with pytest.raises(TypeError):
+        mp.create_motif(False)
+
+
+def test_round_motif_zero_columns():
+    flat = mp.Motif.from_probabilities([[0.25, 0.0], [0.25, 0.0], [0.25, 0.0], [0.25, 0.0]])
+    rounded = mp.round_motif(flat, pct_tolerance=0.3)
+    assert np.isfinite(rounded.matrix).all()
+    np.testing.assert_allclose(rounded.matrix, np.full((4, 2), 0.25))
+
+
+def test_sample_sites_never_draws_zero_prob_base(monkeypatch):
+    class _FixedRng:
+        def __init__(self, val):
+            self._val = val
+
+        def random(self, size):
+            return np.full(size, self._val, dtype=np.float64)
+
+    m = mp.Motif.from_probabilities([[0.0, 0.5], [0.0, 0.0], [0.0, 0.5], [1.0, 0.0]])
+    monkeypatch.setattr(mp.manipulate, "as_rng", lambda r: r)
+    assert mp.sample_sites(m, 5, rng=_FixedRng(0.0)) == ["TA"] * 5
+    assert mp.sample_sites(m, 5, rng=_FixedRng(0.5)) == ["TG"] * 5
+
+
+def test_score_match_vectorized_edge_cases():
+    klf = mp.example_motifs()[0]
+    sites = ["GCCCCGCCCC", "GCCCCNCCCC", "ACGTACGTAC"]
+    got = mp.score_match(klf, sites)
+    want = np.array([mp.score_match(klf, s)[0] for s in sites])
+    np.testing.assert_array_equal(got, want)
+    assert mp.score_match(klf, []).shape == (0,)
+    with pytest.raises(ValueError, match="length"):
+        mp.score_match(klf, ["GCCCCGCCCC", "ACG"])

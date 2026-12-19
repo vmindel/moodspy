@@ -129,3 +129,29 @@ def test_motif_longer_than_255(rng):
     seq = "".join(rng.choice(list("ACGT"), size=700))
     assert len(sc.scan([seq])) == 2 * (700 - 300 + 1)
     assert len(sc.scan([seq[:350] + "N" + seq[351:]])) == 2 * (51 + 50)
+
+
+def test_scan_empty_sequences_and_inf_thresholds():
+    sc = mp.Scanner([np.ones((4, 4))], p_cutoff=1e-3, n_jobs=1)
+    empty = sc.scan([])
+    assert empty.empty and list(empty.columns) == ["seq", "motif", "start", "end", "strand", "score"]
+    # +inf and NaN thresholds produce zero hits without stalling table build
+    sc_inf = mp.Scanner([np.eye(4) * 10], thresholds=[np.inf], w=9, n_jobs=1)
+    assert sc_inf.scan(["ACGT" * 10]).empty
+    sc_nan = mp.Scanner([np.eye(4) * 10], thresholds=[np.nan], w=9, n_jobs=1)
+    assert sc_nan.scan(["ACGT" * 10]).empty
+
+
+def test_p_cutoff_one_dense_fast_path_matches_table(rng):
+    motifs = [rng.integers(0, 30, size=(4, n)).astype(float) for n in (3, 7, 12)]
+    seqs = random_seqs(rng, 40) + ["", "N" * 20, "ACGTNACGTACGT"]
+    sc_fast = mp.Scanner(motifs, p_cutoff=1.0, n_jobs=2)
+    sc_tab = mp.Scanner(motifs, p_cutoff=1.0, w=5, n_jobs=2)
+    c1, s1 = sc_fast.summarize(seqs)
+    c2, s2 = sc_tab.summarize(seqs)
+    np.testing.assert_array_equal(c1.toarray(), c2.toarray())
+    np.testing.assert_allclose(s1.toarray(), s2.toarray(), atol=1e-10)
+    p1 = sc_fast.scan(seqs)
+    p2 = sc_tab.scan(seqs)
+    assert p1[["seq", "motif", "start", "end", "strand"]].equals(p2[["seq", "motif", "start", "end", "strand"]])
+    np.testing.assert_allclose(p1["score"], p2["score"], atol=1e-10)

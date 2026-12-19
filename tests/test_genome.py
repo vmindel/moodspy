@@ -233,3 +233,40 @@ def test_base_counts_cached_on_disk(tmp_path, monkeypatch):
 def test_mixed_line_endings_on_last_line():
     data = b">a\r\n" + b"ACGTACGTAC\r\n" * 3 + b"ACGTACGTAC\n>b\nAC\n"
     assert _build_fai(data) == _reference_fai(data)
+
+
+def test_read_bed_crlf_and_contig_names(tmp_path):
+    bed = tmp_path / "crlf.bed"
+    bed.write_bytes(b"track name=x\r\ntracker1\t10\t20\tpeakA\r\nbrowser_1\t0\t5\tpeakB\r\n")
+    df = mp.read_bed(bed)
+    assert list(df["chrom"]) == ["tracker1", "browser_1"]
+    assert list(df.index) == ["peakA", "peakB"]
+
+
+def test_corrupt_fai_and_counts_cache_rebuilt(tmp_path):
+    from moodspy import genome
+
+    path = tmp_path / "g.fa"
+    write_fasta(path, {"chr1": "ACGT" * 20})
+    (tmp_path / "g.fa.fai").write_text("corrupted\tbad\tline\n")
+    genome._INDEX_MEMO.clear()
+    with mp.FastaFile(path) as fa:
+        assert fa.lengths == {"chr1": 80}
+        # Corrupt counts.json cache and confirm graceful rebuild
+        genome._cache_write(fa._key, "counts.json", "{not json")
+        fa._bg = None
+        assert fa.base_counts().tolist() == [20, 20, 20, 20]
+
+    # Case-insensitive compressed FASTA rejection
+    gz = tmp_path / "BIG.FA.GZ"
+    gz.write_bytes(b"fake")
+    with pytest.raises(ValueError, match="compressed"):
+        mp.FastaFile(gz)
+
+    # _index_consistent accepts valid FASTA without trailing newline (length % lb == 0)
+    no_nl = tmp_path / "nonl.fa"
+    no_nl.write_bytes(b">a\nACGT")
+    genome._INDEX_MEMO.clear()
+    with mp.FastaFile(no_nl) as fa_n:
+        assert fa_n.fetch("a", 0, 4) == "ACGT"
+        assert genome._index_consistent(fa_n.index, fa_n._mm)

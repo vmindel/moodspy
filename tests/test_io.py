@@ -140,3 +140,44 @@ def test_bad_pfm(tmp_path):
     p.write_text("1 2\n3 4\n")
     with pytest.raises(ValueError):
         mp.read_motifs(p)
+
+
+def test_io_sniff_and_parser_edge_cases(tmp_path):
+    # 4-bp raw JASPAR PFM should not be mis-sniffed as HOMER
+    j4 = tmp_path / "m4.pfm"
+    j4.write_text(">MA0001.1 Test4\n10 0 0 0\n0 10 0 0\n0 0 10 0\n0 0 0 10\n")
+    (m4,) = mp.read_motifs(j4)
+    assert m4.label == "MA0001.1_Test4" and m4.kind == "counts" and m4.consensus == "ACGT"
+
+    # 2-token HOCOMOCO .pwm should be sniffed as HOCOMOCO (not HOMER)
+    h2 = tmp_path / "h2.pwm"
+    h2.write_text(">FOXB1.H14CORE.0.SM.B Forkhead box\n-1.2 0.3 0.4 0.5\n0.1 -0.2 0.1 0.0\n0.2 0.2 -0.4 0.0\n")
+    (mh2,) = mp.read_motifs(h2)
+    assert mh2.id == "FOXB1.H14CORE.0.SM.B" and mh2.kind == "log-odds" and mh2.log_base == np.e
+
+    # MEME spaced alphabet & non-uniform background round-trip
+    meme_txt = (
+        "MEME version 5\nALPHABET= A C G T\nBackground letter frequencies\n"
+        "A 0.3 C 0.2 G 0.2 T 0.3\nMOTIF M1 Name1\n"
+        "letter-probability matrix: alength= 4 w= 2 nsites= 20 E= 0\n"
+        "0.5 0.5 0 0\n0 0 0.5 0.5\n"
+    )
+    (mm,) = mp.parse_meme(meme_txt)
+    np.testing.assert_allclose(mm.background, [0.3, 0.2, 0.2, 0.3])
+
+    # write_meme validates dict background and handles zero-sum columns
+    out_m = tmp_path / "bg.meme"
+    z = mp.Motif.from_counts([[10, 0], [0, 0], [0, 0], [0, 0]], id="Z")
+    mp.write_meme([z], out_m, background={"A": 0.3, "C": 0.2, "G": 0.2, "T": 0.3})
+    assert "nan" not in out_m.read_text().lower()
+    with pytest.raises(ValueError):
+        mp.write_meme([z], out_m, background=[0.5, 0.5, 0.0])
+
+    # TRANSFAC tag word boundaries & missing '//'
+    tf = "IDENTIFIER ignored\nAC M1\nNA One\nP0 A C G T\n01 5 0 0 0\nAC M2\nP0 A C G T\n01 0 5 0 0\n"
+    a, b = mp.parse_transfac(tf)
+    assert a.id == "M1" and a.consensus == "A" and b.id == "M2" and b.consensus == "C"
+
+    # Unknown format raises ValueError (not KeyError)
+    with pytest.raises(ValueError, match="unknown motif format"):
+        mp.read_motifs(j4, format="nope")  # type: ignore[arg-type]

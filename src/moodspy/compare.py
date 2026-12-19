@@ -9,6 +9,7 @@ including padding rules, IC filters and score aggregation.
 
 from __future__ import annotations
 
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,7 +19,7 @@ import numba
 import numpy as np
 import pandas as pd
 
-from .manipulate import UM_PSEUDOCOUNT, motif_nsites, ppm
+from .manipulate import UM_PSEUDOCOUNT, _ic_columns, motif_nsites, ppm
 from .motifs import Motif, as_motif_list, motif_labels
 
 Method = Literal["PCC", "EUCL", "SW", "KL", "WEUCL", "ALLR", "BHAT", "HELL", "WPCC", "SEUCL", "MAN", "ALLR_LL"]
@@ -35,75 +36,88 @@ _DBL_MAX = np.finfo(np.float64).max
 
 # ====================================================================== column metrics
 @numba.njit(nogil=True, cache=True, error_model="numpy")
-def _col_score(method, a, b, bkg1, bkg2, n1, n2):
-    r = a.shape[0]
+def _col_score_fast(method, a, b, aux1, aux2, aux2_1, aux2_2, x1, x2, bkg1, bkg2, n1, n2):
+    r = a.shape[1]
     s = 0.0
     if method == 1 or method == 5 or method == 12:  # EUCL, SEUCL, WEUCL
         for j in range(r):
-            d = a[j] - b[j]
+            d = a[x1, j] - b[x2, j]
             s += d * d * ((bkg1[j] + bkg2[j]) if method == 12 else 1.0)
         return s if method == 5 else np.sqrt(s)
     if method == 2:  # KL (symmetrised)
+        same = True
         for j in range(r):
-            s += a[j] * np.log(a[j] / b[j]) + b[j] * np.log(b[j] / a[j])
-        return 0.5 * s
+            if a[x1, j] != b[x2, j]:
+                same = False
+                break
+        if same:
+            return 0.0
+        cross = 0.0
+        for j in range(r):
+            cross += a[x1, j] * aux2[x2, j] + b[x2, j] * aux1[x1, j]
+        out = 0.5 * (aux2_1[x1] + aux2_2[x2] - cross)
+        return 0.0 if out < 0.0 else out
     if method == 3:  # HELL
         for j in range(r):
-            d = np.sqrt(a[j]) - np.sqrt(b[j])
+            d = aux1[x1, j] - aux2[x2, j]
             s += d * d
-        return np.sqrt(s) / np.sqrt(2.0)
+        return np.sqrt(s) * 0.7071067811865475
     if method == 6:  # MAN
         for j in range(r):
-            s += abs(a[j] - b[j])
+            s += abs(a[x1, j] - b[x2, j])
         return s
     if method == 10:  # BHAT
+        same = True
         for j in range(r):
-            s += np.sqrt(a[j] * b[j])
+            if a[x1, j] != b[x2, j]:
+                same = False
+                break
+        if same:
+            for j in range(r):
+                s += a[x1, j]
+            return s
+        for j in range(r):
+            s += aux1[x1, j] * aux2[x2, j]
         return s
     if method == 8:  # SW
         for j in range(r):
-            d = a[j] - b[j]
+            d = a[x1, j] - b[x2, j]
             s += d * d
         return 2.0 - s
     if method == 7:  # PCC
-        sab = 0.0
-        sa = 0.0
-        sb = 0.0
-        saa = 0.0
-        sbb = 0.0
+        if aux2_1[x1] == 0.0 or aux2_2[x2] == 0.0:
+            return 1.0
         for j in range(r):
-            sab += a[j] * b[j]
-            sa += a[j]
-            sb += b[j]
-            saa += a[j] * a[j]
-            sbb += b[j] * b[j]
-        top = r * sab - sa * sb
-        bot = np.sqrt((r * saa - sa * sa) * (r * sbb - sb * sb))
-        return 1.0 if bot == 0 else top / bot
-    if method == 13:  # WPCC
+            s += aux1[x1, j] * aux2[x2, j]
+        return s
+    if method == 13:  # WPCC (universalmotif unnormalised weights)
         m1 = 0.0
         m2 = 0.0
         for j in range(r):
             w = bkg1[j] + bkg2[j]
-            m1 += w * a[j]
-            m2 += w * b[j]
+            m1 += w * a[x1, j]
+            m2 += w * b[x2, j]
         v1 = 0.0
         v2 = 0.0
         cov = 0.0
         for j in range(r):
             w = bkg1[j] + bkg2[j]
-            v1 += w * (a[j] - m1) ** 2
-            v2 += w * (b[j] - m2) ** 2
-            cov += w * (a[j] - m1) * (b[j] - m2)
+            d1 = a[x1, j] - m1
+            d2 = b[x2, j] - m2
+            v1 += w * d1 * d1
+            v2 += w * d2 * d2
+            cov += w * d1 * d2
+        if v1 <= 0.0 or v2 <= 0.0:
+            return 1.0
         bot = np.sqrt(v1 * v2)
-        return 1.0 if bot == 0 else cov / bot
+        return 1.0 if bot == 0.0 else cov / bot
     # ALLR (9), ALLR_LL (11)
     left = 0.0
     right = 0.0
     for j in range(r):
-        left += b[j] * n2 * np.log(a[j] / bkg1[j])
-        right += a[j] * n1 * np.log(b[j] / bkg2[j])
-    s = (left + right) / (n1 + n2)
+        left += b[x2, j] * aux1[x1, j]
+        right += a[x1, j] * aux2[x2, j]
+    s = (left * n2 + right * n1) / (n1 + n2)
     if method == 11 and s < -2.0:
         s = -2.0
     return s
@@ -112,6 +126,8 @@ def _col_score(method, a, b, bkg1, bkg2, n1, n2):
 @numba.njit(nogil=True, cache=True, error_model="numpy")
 def _combine(vals, w, n, strat):
     """universalmotif's calc_final_score() over the ``n`` aligned (non-gap) columns."""
+    if n <= 0:
+        return np.nan
     if strat == 1:
         return vals[:n].sum()
     if strat == 2:
@@ -178,64 +194,112 @@ def _equalize(m1, m2, ic1, ic2, overlap):
 
 
 @numba.njit(nogil=True, cache=True, error_model="numpy")
-def _best_offset(m1, m2, ic1, ic2, method, strat, overlap, minic, norm, posic,
-                 bkg1, bkg2, n1, n2, similarity):
-    """Best score over all offsets of ``m2`` against ``m1`` (no reverse complement).
+def _best_offset_aux(m1, m2, ic1, ic2, aux1, aux2, aux2_1, aux2_2, method, strat,
+                     overlap, minic, norm, posic, bkg1, bkg2, n1, n2, similarity,
+                     vals, wts):
+    """Best score over all offsets of ``m2`` against ``m1`` without padding allocations.
 
-    Returns ``(score, index)`` where ``index`` enumerates offsets as
-    universalmotif does (the shorter padded motif slides along the longer).
-    ``score`` is +-DBL_MAX when every offset failed the mean IC filter.
+    Returns ``(score, index)`` where ``index`` enumerates offsets identically to
+    ``_equalize`` (the shorter padded motif slides along the longer).
+    ``score`` is +-DBL_MAX when every offset failed the IC or overlap filters.
     """
-    tlen = max(m1.shape[0], m2.shape[0])
-    a, b, ia, ib = _equalize(m1, m2, ic1, ic2, overlap)
-    minw = min(a.shape[0], b.shape[0])
-    fori = 1 + a.shape[0] - minw
-    forj = 1 + b.shape[0] - minw
+    len1 = m1.shape[0]
+    len2 = m2.shape[0]
+    tlen = len1 if len1 > len2 else len2
+    if overlap < 1.0:
+        o1 = int(overlap * len1)
+        o2 = int(overlap * len2)
+    else:
+        o1 = int(overlap)
+        o2 = int(overlap)
+    add1 = 0 if o1 > len2 else len2 - o1
+    add2 = 0 if o2 > len1 else len1 - o2
+    if add1 == 0 or add2 == 0:
+        pad1 = 0
+        pad2 = 0
+    elif len2 > len1:
+        pad1 = add1
+        pad2 = 0
+    else:
+        pad1 = 0
+        pad2 = add2
+    len_a = len1 + 2 * pad1
+    len_b = len2 + 2 * pad2
+    minw = len_a if len_a < len_b else len_b
+    fori = 1 + len_a - minw
+    forj = 1 + len_b - minw
     dmax = 1.7976931348623157e308
-    vals = np.empty(minw)
-    wts = np.empty(minw)
     best = 0.0
     best_i = -1
     counter = 0
     for i in range(fori):
-        for j in range(forj):
-            s1 = 0.0
+        lo1 = 0 if pad1 - i < 0 else pad1 - i
+        hi1 = minw if len1 + pad1 - i > minw else len1 + pad1 - i
+        ov1 = hi1 - lo1
+        if ov1 < 0:
+            ov1 = 0
+        s1 = 0.0
+        if posic > 0.0:
             c1 = 0
-            s2 = 0.0
-            c2 = 0
-            n = 0
-            for k in range(minw):
-                t1 = ia[k + i]
-                t2 = ib[k + j]
-                g1 = a[k + i, 0] >= 0
-                g2 = b[k + j, 0] >= 0
-                if posic > 0:
-                    if t1 < posic:
-                        t1 = -1.0
-                        g1 = False
-                    if t2 < posic:
-                        t2 = -1.0
-                        g2 = False
-                if t1 >= 0:
+            for k in range(lo1, hi1):
+                t1 = ic1[k + i - pad1]
+                if t1 >= posic:
                     s1 += t1
                     c1 += 1
-                if t2 >= 0:
-                    s2 += t2
-                    c2 += 1
-                if g1 and g2:
-                    vals[n] = _col_score(method, a[k + i], b[k + j], bkg1, bkg2, n1, n2)
-                    wts[n] = t1 + t2
-                    n += 1
-            lowic = s1 / c1 < minic or s2 / c2 < minic
-            alignlen = n if norm else tlen
-            if lowic:
+        else:
+            c1 = minw - ov1
+            for k in range(lo1, hi1):
+                t1 = ic1[k + i - pad1]
+                if t1 >= 0.0:
+                    s1 += t1
+                    c1 += 1
+        for j in range(forj):
+            lo2 = 0 if pad2 - j < 0 else pad2 - j
+            hi2 = minw if len2 + pad2 - j > minw else len2 + pad2 - j
+            ov2 = hi2 - lo2
+            if ov2 < 0:
+                ov2 = 0
+            s2 = 0.0
+            if posic > 0.0:
+                c2 = 0
+                for k in range(lo2, hi2):
+                    t2 = ic2[k + j - pad2]
+                    if t2 >= posic:
+                        s2 += t2
+                        c2 += 1
+            else:
+                c2 = minw - ov2
+                for k in range(lo2, hi2):
+                    t2 = ic2[k + j - pad2]
+                    if t2 >= 0.0:
+                        s2 += t2
+                        c2 += 1
+            if c1 == 0 or c2 == 0 or s1 / c1 < minic or s2 / c2 < minic:
                 ans = -dmax if similarity else dmax
             else:
-                ans = _combine(vals, wts, n, strat)
-                if method == 1 or method == 2 or method == 12:
-                    ans *= tlen / alignlen
+                k0 = lo1 if lo1 > lo2 else lo2
+                k1 = hi1 if hi1 < hi2 else hi2
+                n = 0
+                for k in range(k0, k1):
+                    x1 = k + i - pad1
+                    x2 = k + j - pad2
+                    t1 = ic1[x1]
+                    t2 = ic2[x2]
+                    if posic > 0.0 and (t1 < posic or t2 < posic):
+                        continue
+                    vals[n] = _col_score_fast(method, m1, m2, aux1, aux2, aux2_1, aux2_2,
+                                              x1, x2, bkg1, bkg2, n1, n2)
+                    wts[n] = t1 + t2
+                    n += 1
+                if n == 0:
+                    ans = -dmax if similarity else dmax
                 else:
-                    ans *= alignlen / tlen
+                    alignlen = n if norm else tlen
+                    ans = _combine(vals, wts, n, strat)
+                    if not similarity:
+                        ans *= tlen / alignlen
+                    else:
+                        ans *= alignlen / tlen
             if best_i < 0 or (similarity and best < ans) or (not similarity and ans < best):
                 best = ans
                 best_i = counter
@@ -243,26 +307,89 @@ def _best_offset(m1, m2, ic1, ic2, method, strat, overlap, minic, norm, posic,
     return best, best_i
 
 
+def _build_aux_single(mat: np.ndarray, bkg: np.ndarray, method: int) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute per-column arrays for fast ``_col_score_fast`` evaluation."""
+    if method == 9 or method == 11:  # ALLR, ALLR_LL
+        return np.ascontiguousarray(np.log(mat / bkg[None, :])), np.empty(0, dtype=np.float64)
+    if method == 2:  # KL
+        lm = np.log(mat)
+        return np.ascontiguousarray(lm), np.ascontiguousarray((mat * lm).sum(axis=1))
+    if method == 3 or method == 10:  # HELL, BHAT
+        return np.ascontiguousarray(np.sqrt(mat)), np.empty(0, dtype=np.float64)
+    if method == 7:  # PCC
+        r = mat.shape[1]
+        u = np.zeros_like(mat)
+        flags = np.zeros(mat.shape[0], dtype=np.float64)
+        sa = mat.sum(axis=1)
+        saa = (mat * mat).sum(axis=1)
+        var_r = np.maximum(0.0, r * saa - sa * sa)
+        const = np.all(mat == mat[:, :1], axis=1) | (var_r <= 0.0)
+        c = mat - (sa / r)[:, None]
+        ns = (c * c).sum(axis=1)
+        ok = (~const) & (ns > 0.0)
+        if ok.any():
+            u[ok] = c[ok] / np.sqrt(ns[ok])[:, None]
+            flags[ok] = 1.0
+        return np.ascontiguousarray(u), np.ascontiguousarray(flags)
+    return np.empty((0, 4), dtype=np.float64), np.empty(0, dtype=np.float64)
+
+
+def _best_offset(m1, m2, ic1, ic2, method, strat, overlap, minic, norm, posic,
+                 bkg1, bkg2, n1, n2, similarity):
+    """Best score over all offsets of ``m2`` against ``m1`` (no reverse complement)."""
+    aux1, aux2_1 = _build_aux_single(m1, bkg1, method)
+    aux2, aux2_2 = _build_aux_single(m2, bkg2, method)
+    max_w = max(m1.shape[0], m2.shape[0])
+    vals = np.empty(max_w)
+    wts = np.empty(max_w)
+    return _best_offset_aux(m1, m2, ic1, ic2, aux1, aux2, aux2_1, aux2_2,
+                            method, strat, overlap, minic, norm, posic,
+                            bkg1, bkg2, n1, n2, similarity, vals, wts)
+
+
 @numba.njit(nogil=True, cache=True, error_model="numpy")
-def _compare_batch(flat, offs, ics, bkgs, nsites, idx1, idx2, method, strat, overlap,
-                   rc, minic, norm, posic, similarity, out_score, out_rc, out_off):
+def _compare_batch(flat, flat_rc, offs, ics, ics_rc, aux, aux_rc, aux2, aux2_rc,
+                   bkgs, nsites, idx1, idx2, method, strat, overlap, rc, minic,
+                   norm, posic, similarity, out_score, out_rc, out_off):
+    has_aux = aux.shape[0] > 0
+    has_aux2 = aux2.shape[0] > 0
+    max_w = 1
+    for p in range(idx1.shape[0]):
+        w1 = offs[idx1[p] + 1] - offs[idx1[p]]
+        w2 = offs[idx2[p] + 1] - offs[idx2[p]]
+        if w1 > max_w:
+            max_w = w1
+        if w2 > max_w:
+            max_w = w2
+    vals = np.empty(max_w)
+    wts = np.empty(max_w)
     for p in range(idx1.shape[0]):
         i = idx1[p]
         j = idx2[p]
-        m1 = flat[offs[i] : offs[i + 1]]
-        m2 = flat[offs[j] : offs[j + 1]]
-        ic1 = ics[offs[i] : offs[i + 1]]
-        ic2 = ics[offs[j] : offs[j + 1]]
-        s, o = _best_offset(m1, m2, ic1, ic2, method, strat, overlap, minic, norm, posic,
-                            bkgs[i], bkgs[j], nsites[i], nsites[j], similarity)
+        s1, e1 = offs[i], offs[i + 1]
+        s2, e2 = offs[j], offs[j + 1]
+        m1 = flat[s1:e1]
+        m2 = flat[s2:e2]
+        ic1 = ics[s1:e1]
+        ic2 = ics[s2:e2]
+        a1 = aux[s1:e1] if has_aux else aux
+        a2 = aux[s2:e2] if has_aux else aux
+        b1 = aux2[s1:e1] if has_aux2 else aux2
+        b2 = aux2[s2:e2] if has_aux2 else aux2
+        s, o = _best_offset_aux(m1, m2, ic1, ic2, a1, a2, b1, b2, method, strat, overlap,
+                                minic, norm, posic, bkgs[i], bkgs[j], nsites[i], nsites[j],
+                                similarity, vals, wts)
         out_score[p] = s
         out_off[p] = o
         out_rc[p] = False
         if rc:
-            m2r = m2[::-1, ::-1].copy()
-            ic2r = ic2[::-1].copy()
-            sr, orc = _best_offset(m1, m2r, ic1, ic2r, method, strat, overlap, minic, norm, posic,
-                                   bkgs[i], bkgs[j], nsites[i], nsites[j], similarity)
+            m2r = flat_rc[s2:e2]
+            ic2r = ics_rc[s2:e2]
+            a2r = aux_rc[s2:e2] if has_aux else aux_rc
+            b2r = aux2_rc[s2:e2] if has_aux2 else aux2_rc
+            sr, orc = _best_offset_aux(m1, m2r, ic1, ic2r, a1, a2r, b1, b2r, method, strat,
+                                       overlap, minic, norm, posic, bkgs[i], bkgs[j],
+                                       nsites[i], nsites[j], similarity, vals, wts)
             if (similarity and sr > s) or (not similarity and sr < s):
                 out_score[p] = sr
                 out_off[p] = orc
@@ -276,13 +403,20 @@ class _Prepared:
     labels: list[str]
     raw: list[np.ndarray]  # (L, 4) matrices before the +0.01 fix
     flat: np.ndarray       # (sum L, 4) matrices used for scoring
+    flat_rc: np.ndarray    # (sum L, 4) reverse-complement matrices per motif
     offs: np.ndarray
     ics: np.ndarray
+    ics_rc: np.ndarray
+    aux: np.ndarray        # (sum L, 4) or (0, 4) precomputed column transforms
+    aux_rc: np.ndarray
+    aux2: np.ndarray       # (sum L,) or (0,) precomputed column scalars
+    aux2_rc: np.ndarray
     bkgs: np.ndarray
     nsites: np.ndarray
 
 
-def _position_ic(mat: np.ndarray, bkg: np.ndarray, use_type: str, relative: bool) -> np.ndarray:
+def _position_ic(mat: np.ndarray, bkg: np.ndarray, use_type: str, relative: bool,
+                 clamp_zero: bool = True) -> np.ndarray:
     """universalmotif's internal_posIC() on (L, 4) rows."""
     if use_type == "ICM":
         return mat.sum(axis=1)
@@ -293,7 +427,8 @@ def _position_ic(mat: np.ndarray, bkg: np.ndarray, use_type: str, relative: bool
         return np.maximum(h, 0.0).sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         ent = np.where(mat > 0, -mat * np.log2(mat), 0.0).sum(axis=1)
-    return np.log2(mat.shape[1]) - ent
+    ic = np.log2(mat.shape[1]) - ent
+    return np.maximum(ic, 0.0) if clamp_zero else ic
 
 
 def _prepare(motifs: Any, method: str, use_type: str, relative_entropy: bool,
@@ -305,29 +440,57 @@ def _prepare(motifs: Any, method: str, use_type: str, relative_entropy: bool,
     if use_type == "ICM" and method in ("ALLR", "ALLR_LL"):
         raise ValueError("use_type='ICM' is not allowed with ALLR / ALLR_LL")
     mots = as_motif_list(motifs)
-    raw, mats, ics, bkgs = [], [], [], []
+    method_code = _METHODS[method]
+    pseudo = method in _PSEUDO_METHODS
+    raw, mats, ics, bkgs, aux_list, aux2_list = [], [], [], [], [], []
     for m in mots:
         p = ppm(m, pseudocount)
         bkg = m.background.copy()
         if use_type == "ICM":
-            from .manipulate import _ic_columns
-
             p = _ic_columns(p, bkg, relative_entropy)
         mat = np.ascontiguousarray(p.T)
         raw.append(mat)
-        if method in _PSEUDO_METHODS:
+        if pseudo:
             mat = mat + 0.01
             if (bkg == 0).any():
                 bkg = bkg + 0.0025
         mats.append(mat)
         bkgs.append(bkg)
-        ics.append(_position_ic(mat, bkg, use_type, relative_entropy))
+        # Keep raw 2 - H for +0.01 pseudo methods (ALLR/KL/ALLR_LL) to match
+        # universalmotif's internal_posIC() on shifted columns (e.g. [0.26]*4).
+        ics.append(_position_ic(mat, bkg, use_type, relative_entropy, clamp_zero=not pseudo))
+        a1, a2 = _build_aux_single(mat, bkg, method_code)
+        aux_list.append(a1)
+        aux2_list.append(a2)
     offs = np.zeros(len(mats) + 1, dtype=np.int64)
     np.cumsum([x.shape[0] for x in mats], out=offs[1:])
+    if aux_list[0].shape[0] > 0:
+        aux = np.ascontiguousarray(np.concatenate(aux_list))
+        if method_code in (9, 11):
+            # ALLR/ALLR_LL divide by the motif's unreversed background; do not reverse bkg on RC
+            aux_rc = np.ascontiguousarray(
+                np.concatenate([np.log(m[::-1, ::-1] / b[None, :]) for m, b in zip(mats, bkgs)])
+            )
+        else:
+            aux_rc = np.ascontiguousarray(np.concatenate([x[::-1, ::-1] for x in aux_list]))
+    else:
+        aux = np.empty((0, 4), dtype=np.float64)
+        aux_rc = aux
+    if aux2_list[0].shape[0] > 0:
+        aux2 = np.ascontiguousarray(np.concatenate(aux2_list))
+        aux2_rc = np.ascontiguousarray(np.concatenate([x[::-1] for x in aux2_list]))
+    else:
+        aux2 = np.empty(0, dtype=np.float64)
+        aux2_rc = aux2
     return _Prepared(
         motifs=mots, labels=motif_labels(mots), raw=raw,
-        flat=np.ascontiguousarray(np.concatenate(mats)), offs=offs,
-        ics=np.concatenate(ics), bkgs=np.array(bkgs),
+        flat=np.ascontiguousarray(np.concatenate(mats)),
+        flat_rc=np.ascontiguousarray(np.concatenate([x[::-1, ::-1] for x in mats])),
+        offs=offs,
+        ics=np.ascontiguousarray(np.concatenate(ics)),
+        ics_rc=np.ascontiguousarray(np.concatenate([x[::-1] for x in ics])),
+        aux=aux, aux_rc=aux_rc, aux2=aux2, aux2_rc=aux2_rc,
+        bkgs=np.array(bkgs),
         nsites=np.array([motif_nsites(m) for m in mots]),
     )
 
@@ -340,37 +503,59 @@ def _check_strat(method: str, score_strat: str) -> None:
                          "(ALLR, ALLR_LL, PCC)")
 
 
-def _n_threads(n_jobs: int | None) -> int:
-    if n_jobs is None:
-        return os.cpu_count() or 1
-    return max(1, int(n_jobs))
+def _resolve_jobs(n_jobs: int | None) -> int:
+    if n_jobs is None or n_jobs <= 0:
+        try:
+            return len(os.sched_getaffinity(0)) or (os.cpu_count() or 1)
+        except (AttributeError, OSError):
+            return os.cpu_count() or 1
+    return int(n_jobs)
 
 
 def _run_pairs(q: _Prepared, t: _Prepared | None, idx1, idx2, method, score_strat, min_overlap,
                try_rc, min_mean_ic, normalise_scores, min_position_ic, n_jobs):
     """Score pairs (q[idx1], t[idx2]); returns score, used-RC flag and offset index."""
-    if min_mean_ic < 0 or min_position_ic < 0:
-        raise ValueError("min_mean_ic and min_position_ic must be >= 0")
+    if not np.isfinite(min_mean_ic) or not np.isfinite(min_position_ic) or min_mean_ic < 0 or min_position_ic < 0:
+        raise ValueError("min_mean_ic and min_position_ic must be finite and >= 0")
+    if not np.isfinite(min_overlap) or min_overlap < 0:
+        raise ValueError("min_overlap must be finite and >= 0")
     if t is not None:
         # put both sets into one flat array so the kernel sees a single motif list
         nq = len(q.raw)
         flat = np.ascontiguousarray(np.concatenate([q.flat, t.flat]))
+        flat_rc = np.ascontiguousarray(np.concatenate([q.flat_rc, t.flat_rc]))
         offs = np.concatenate([q.offs, t.offs[1:] + q.offs[-1]])
-        ics = np.concatenate([q.ics, t.ics])
+        ics = np.ascontiguousarray(np.concatenate([q.ics, t.ics]))
+        ics_rc = np.ascontiguousarray(np.concatenate([q.ics_rc, t.ics_rc]))
+        if q.aux.shape[0] > 0:
+            aux = np.ascontiguousarray(np.concatenate([q.aux, t.aux]))
+            aux_rc = np.ascontiguousarray(np.concatenate([q.aux_rc, t.aux_rc]))
+        else:
+            aux = q.aux
+            aux_rc = q.aux_rc
+        if q.aux2.shape[0] > 0:
+            aux2 = np.ascontiguousarray(np.concatenate([q.aux2, t.aux2]))
+            aux2_rc = np.ascontiguousarray(np.concatenate([q.aux2_rc, t.aux2_rc]))
+        else:
+            aux2 = q.aux2
+            aux2_rc = q.aux2_rc
         bkgs = np.concatenate([q.bkgs, t.bkgs])
         nsites = np.concatenate([q.nsites, t.nsites])
         idx2 = idx2 + nq
     else:
-        flat, offs, ics, bkgs, nsites = q.flat, q.offs, q.ics, q.bkgs, q.nsites
+        flat, flat_rc, offs = q.flat, q.flat_rc, q.offs
+        ics, ics_rc = q.ics, q.ics_rc
+        aux, aux_rc, aux2, aux2_rc = q.aux, q.aux_rc, q.aux2, q.aux2_rc
+        bkgs, nsites = q.bkgs, q.nsites
     n = len(idx1)
     score = np.empty(n)
     rc = np.zeros(n, dtype=np.bool_)
     off = np.zeros(n, dtype=np.int64)
-    overlap = 1.0 if min_overlap < 0 else float(min_overlap)
-    args = (flat, offs, ics, bkgs, nsites)
+    overlap = float(min_overlap)
+    args = (flat, flat_rc, offs, ics, ics_rc, aux, aux_rc, aux2, aux2_rc, bkgs, nsites)
     kw = (_METHODS[method], _STRATS[score_strat], overlap, bool(try_rc), float(min_mean_ic),
           bool(normalise_scores), float(min_position_ic), method in _SIMILARITIES)
-    threads = min(_n_threads(n_jobs), max(1, n // 256))
+    threads = min(_resolve_jobs(n_jobs), max(1, n // 256))
     bounds = np.linspace(0, n, threads + 1).astype(np.int64)
 
     def work(c):
@@ -551,6 +736,10 @@ def merge_motifs(
         the largest of the inputs and the averaged background.
     """
     _check_strat(method, score_strat)
+    if not np.isfinite(min_mean_ic) or not np.isfinite(min_position_ic) or min_mean_ic < 0 or min_position_ic < 0:
+        raise ValueError("min_mean_ic and min_position_ic must be finite and >= 0")
+    if not np.isfinite(min_overlap) or min_overlap < 0:
+        raise ValueError("min_overlap must be finite and >= 0")
     mots = as_motif_list(motifs)
     if len(mots) == 1:
         return mots[0].copy()
@@ -558,7 +747,7 @@ def merge_motifs(
     pseudo = method in _PSEUDO_METHODS
     sim = method in _SIMILARITIES
     kw = dict(method=_METHODS[method], strat=_STRATS[score_strat],
-              overlap=1.0 if min_overlap < 0 else float(min_overlap), minic=float(min_mean_ic),
+              overlap=float(min_overlap), minic=float(min_mean_ic),
               norm=bool(normalise_scores), posic=float(min_position_ic), similarity=sim)
 
     def fixed(mat):
@@ -575,8 +764,8 @@ def merge_motifs(
         m2 = prep.raw[i]
         mp1, mp2 = fixed(merged), fixed(m2)
         b1, b2 = bkgfix(merged_bkg), bkgfix(mots[i].background.copy())
-        ic1 = _position_ic(mp1, b1, "PPM", relative_entropy)
-        ic2 = _position_ic(mp2, b2, "PPM", relative_entropy)
+        ic1 = _position_ic(mp1, b1, "PPM", relative_entropy, clamp_zero=not pseudo)
+        ic2 = _position_ic(mp2, b2, "PPM", relative_entropy, clamp_zero=not pseudo)
         n1 = prep.nsites[0] if i == 1 else nsites_merged
         s, off = _best_offset(mp1, mp2, ic1, ic2, kw["method"], kw["strat"], kw["overlap"],
                               kw["minic"], kw["norm"], kw["posic"], b1, b2, n1, prep.nsites[i], sim)
@@ -601,9 +790,37 @@ def merge_motifs(
     names = list(dict.fromkeys(m.name or m.label for m in mots))
     return Motif.from_probabilities(
         merged.T, name=name if name is not None else "/".join(names),
-        nsites=float(max(prep.nsites)), background=None,
+        nsites=float(max(prep.nsites)), background=merged_bkg,
         meta={"merged_background": merged_bkg},
     )
+
+
+def _to_distance_matrix(comp: np.ndarray, method: str,
+                        threshold: float | None = None) -> np.ndarray | tuple[np.ndarray, float]:
+    """Convert a pairwise comparison matrix (and optional similarity threshold) to distances."""
+    if not np.isfinite(comp).all():
+        raise ValueError("non-finite value in the comparison matrix: lower min_mean_ic / "
+                         "min_position_ic or drop the low-IC motifs")
+    is_sim = method in _SIMILARITIES
+    if threshold is None:
+        if is_sim:
+            diag = np.diag(comp)
+            d = 0.5 * (diag[:, None] + diag[None, :]) - comp
+        else:
+            d = comp.copy()
+        d = np.maximum(0.5 * (d + d.T), 0.0)
+        np.fill_diagonal(d, 0.0)
+        return d
+    if is_sim:
+        ref = float(np.max(comp))
+        d = ref - comp
+        t = ref - float(threshold)
+    else:
+        d = comp.copy()
+        t = float(threshold)
+    d = np.maximum(0.5 * (d + d.T), 0.0)
+    np.fill_diagonal(d, 0.0)
+    return d, t
 
 
 def merge_similar(
@@ -654,14 +871,9 @@ def merge_similar(
                           normalise_scores=normalise_scores, min_position_ic=min_position_ic,
                           score_strat=score_strat_compare, pseudocount=pseudocount,
                           n_jobs=n_jobs).to_numpy()
-    if np.isnan(comp).any():
-        raise ValueError("NaN in the comparison matrix: lower min_mean_ic / min_position_ic "
-                         "or drop the low-IC motifs")
-    if method in ("PCC", "SW", "WPCC"):
-        threshold = comp[0, 0] - threshold
-        comp = comp[0, 0] - comp
-    dist = squareform(comp, checks=False)
-    groups = fcluster(linkage(dist, "complete"), t=threshold, criterion="distance")
+    d, t = _to_distance_matrix(comp, method, threshold)
+    dist = squareform(d, checks=False)
+    groups = fcluster(linkage(dist, "complete"), t=t, criterion="distance")
     _, first = np.unique(groups, return_index=True)
     order = groups[np.sort(first)]
     clusters = [[mots[i] for i in np.flatnonzero(groups == g)] for g in order]
@@ -728,6 +940,7 @@ def align_motifs(
     score_strat: ScoreStrat = "sum",
     anchor: int | str | None = None,
     pseudocount: float = UM_PSEUDOCOUNT,
+    n_jobs: int | None = None,
 ) -> MotifAlignment:
     """Align motifs to one anchor motif for plotting or inspection.
 
@@ -750,8 +963,14 @@ def align_motifs(
         a = int(np.argmax([motif_ic(m, pseudocount).sum() for m in mots]))
     elif isinstance(anchor, str):
         a = labels.index(anchor)
+    elif isinstance(anchor, (bool, np.bool_)) or not isinstance(anchor, (int, np.integer)):
+        raise TypeError(f"anchor must be None, a motif label or an int, got {type(anchor).__name__}")
     else:
         a = int(anchor)
+        if a < 0:
+            a += len(mots)
+        if not 0 <= a < len(mots):
+            raise IndexError(f"anchor index {anchor} out of range for {len(mots)} motifs")
     order = [a] + [i for i in range(len(mots)) if i != a]
     prep = _prepare([mots[i] for i in order], method, "PPM", relative_entropy, pseudocount)
     n = len(order)
@@ -762,12 +981,13 @@ def align_motifs(
     idx1 = np.zeros(n - 1, dtype=np.int64)
     idx2 = np.arange(1, n, dtype=np.int64)
     score, rc, off = _run_pairs(prep, None, idx1, idx2, method, score_strat, min_overlap, try_rc,
-                                min_mean_ic, normalise_scores, min_position_ic, 1)
+                                min_mean_ic, normalise_scores, min_position_ic, n_jobs)
     starts = [0]
     out = [prep.motifs[0].copy()]
+    strands = ["+"]
     for k in range(n - 1):
         m = prep.motifs[k + 1]
-        failed = abs(score[k]) == _DBL_MAX
+        failed = not np.isfinite(score[k]) or abs(score[k]) == _DBL_MAX
         use_rc = bool(rc[k]) and not failed
         m2 = m.reverse_complement() if use_rc else m.copy()
         mat2 = prep.raw[k + 1][::-1, ::-1] if use_rc else prep.raw[k + 1]
@@ -777,6 +997,7 @@ def align_motifs(
         first_b = int(np.flatnonzero(b_frame[:, 0] >= 0)[0])
         starts.append(first_b - first_a)
         out.append(m2)
+        strands.append("-" if use_rc else "+")
         if failed:
             score[k] = np.nan
     starts = np.array(starts)
@@ -784,7 +1005,7 @@ def align_motifs(
     starts = starts + shift
     lengths = np.array([m.length for m in out])
     table = pd.DataFrame({
-        "offset": starts, "strand": ["+"] + ["-" if (rc[k] and not np.isnan(score[k])) else "+" for k in range(n - 1)],
+        "offset": starts, "strand": strands,
         "length": lengths, "score": np.concatenate([[np.nan], score]),
     }, index=pd.Index([labels[i] for i in order], name="motif"))
     return MotifAlignment(out, table, int((starts + lengths).max()))
@@ -873,18 +1094,13 @@ def motif_tree(
     if method in ("ALLR", "ALLR_LL"):
         raise ValueError("ALLR / ALLR_LL scores cannot be turned into distances")
     mots = as_motif_list(motifs)
+    if len(mots) < 2:
+        raise ValueError("motif_tree requires at least 2 motifs")
     comp = compare_motifs(mots, method=method, use_type=use_type, min_overlap=min_overlap,
                           min_position_ic=min_position_ic, try_rc=try_rc, min_mean_ic=min_mean_ic,
                           relative_entropy=relative_entropy, score_strat=score_strat,
                           pseudocount=pseudocount, n_jobs=n_jobs)
-    if comp.isna().to_numpy().any():
-        raise ValueError("NaN in the comparison matrix: lower min_mean_ic / min_position_ic")
-    d = comp.to_numpy()
-    if method in _SIMILARITIES:
-        d = np.diag(d)[:, None] - d
-        d = (d + d.T) / 2
-    d = np.maximum(d, 0.0)
-    np.fill_diagonal(d, 0.0)
+    d = _to_distance_matrix(comp.to_numpy(), method)
     dist = pd.DataFrame(d, index=comp.index, columns=comp.columns)
     return MotifTree(_linkage(squareform(d, checks=False), linkage), dist, mots)
 
@@ -900,33 +1116,33 @@ def _average(x: np.ndarray, how: str) -> float:
 _PCC_BINS = 51
 
 
-def _pcc_cols(q: np.ndarray, t: np.ndarray) -> np.ndarray:
-    """PCC of every column of ``q`` (n, 4) with every column of ``t`` (m, 4), centred on 0.25."""
-    qd = q - 0.25
-    td = t - 0.25
-    sqq = (qd * qd).sum(axis=1)
-    stt = (td * td).sum(axis=1)
-    num = qd @ td.T
-    den = np.sqrt(np.outer(sqq, stt))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        out = num / den
-    out[(sqq < 1e-12)[:, None] | (stt < 1e-12)[None, :]] = 0.0
-    return out
+def _norm_cols(mat: np.ndarray) -> np.ndarray:
+    """Centre columns on 0.25 and scale to unit L2 norm (zero if squared norm < 1e-12)."""
+    d = mat - 0.25
+    sq = (d * d).sum(axis=1)
+    out = np.zeros_like(d)
+    ok = sq >= 1e-12
+    if ok.any():
+        out[ok] = d[ok] / np.sqrt(sq[ok])[:, None]
+    return np.ascontiguousarray(out)
 
 
-@numba.njit(nogil=True, cache=True)
-def _lite_align(qf, qoff, tf, toff, qi, ti, min_overlap, rc, out_score, out_L, out_off,
-                out_strand, out_qstart, out_ntested):
+@numba.njit(nogil=True, cache=True, error_model="numpy")
+def _lite_align(qf, qf_rc, qoff, tf, toff, qi, ti, min_overlap, rc,
+                out_score, out_L, out_off, out_strand, out_qstart, out_ntested):
     for p in range(qi.shape[0]):
-        q = qf[qoff[qi[p]] : qoff[qi[p] + 1]]
-        t = tf[toff[ti[p]] : toff[ti[p] + 1]]
-        wq = q.shape[0]
-        wt = t.shape[0]
+        iq = qi[p]
+        it = ti[p]
+        q0, q1 = qoff[iq], qoff[iq + 1]
+        t0, t1 = toff[it], toff[it + 1]
+        wq = q1 - q0
+        wt = t1 - t0
         mo = min(min_overlap, wq, wt)
         best = -np.inf
         nt = 0
+        t = tf[t0:t1]
         for orient in range(2 if rc else 1):
-            qq = q if orient == 0 else q[::-1, ::-1]
+            qq = qf[q0:q1] if orient == 0 else qf_rc[q0:q1]
             for d in range(mo - wt, wq - mo + 1):
                 t_start = 0 if d >= 0 else -d
                 t_end = min(wq - d, wt)
@@ -936,17 +1152,10 @@ def _lite_align(qf, qoff, tf, toff, qi, ti, min_overlap, rc, out_score, out_L, o
                 q_start = d + t_start
                 s = 0.0
                 for j in range(L):
-                    sqq = 0.0
-                    stt = 0.0
-                    sqt = 0.0
-                    for b in range(4):
-                        x = qq[q_start + j, b] - 0.25
-                        y = t[t_start + j, b] - 0.25
-                        sqq += x * x
-                        stt += y * y
-                        sqt += x * y
-                    if sqq >= 1e-12 and stt >= 1e-12:
-                        s += sqt / np.sqrt(sqq * stt)
+                    a = q_start + j
+                    b = t_start + j
+                    s += (qq[a, 0] * t[b, 0] + qq[a, 1] * t[b, 1]
+                          + qq[a, 2] * t[b, 2] + qq[a, 3] * t[b, 3])
                 nt += 1
                 if s > best or nt == 1:
                     best = s
@@ -983,31 +1192,56 @@ def _enum_cols(bkg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.array(cols), w / w.sum()
 
 
-def _lite_pvalues(q_mat, strand, qstart, L, score, ntested, null_cols, null_w):
+def _lite_pvalues(q_norm, q_norm_rc, strand, qstart, L, score, ntested, null_norm_T, null_w):
     """Bonferroni-corrected p-values of one query's best alignments (Tomtom-style null)."""
     out = np.ones(len(score))
-    cache = {}
     for orient in (0, 1):
         sel = np.flatnonzero((strand == orient) & (L > 0) & (ntested > 0))
         if not len(sel):
             continue
-        qq = q_mat if orient == 0 else q_mat[::-1, ::-1]
-        bins = _bin_pcc(_pcc_cols(qq, null_cols))
+        qq = q_norm if orient == 0 else q_norm_rc
+        bins = _bin_pcc(qq @ null_norm_T)
         pmfs = np.zeros((len(qq), _PCC_BINS))
         for i in range(len(qq)):
             pmfs[i] = np.bincount(bins[i], weights=null_w, minlength=_PCC_BINS)
+        qs_groups: dict[int, list[int]] = {}
         for k in sel:
-            key = (orient, int(qstart[k]), int(L[k]))
-            if key not in cache:
-                pmf = pmfs[qstart[k]]
-                for c in range(qstart[k] + 1, qstart[k] + L[k]):
-                    pmf = np.convolve(pmf, pmfs[c])
-                cache[key] = np.cumsum(pmf[::-1])[::-1]  # upper tail
-            tail = cache[key]
-            per = np.clip((score[k] / L[k] + 1.0) / 2.0, 0.0, 1.0)
-            b = int(np.clip(np.floor(per * (_PCC_BINS - 1) * L[k] + 0.5), 0, L[k] * (_PCC_BINS - 1)))
-            p = float(np.clip(tail[b], 0.0, 1.0)) if b < len(tail) else 0.0
-            out[k] = min(1.0, p * ntested[k])
+            qs_groups.setdefault(int(qstart[k]), []).append(int(k))
+        for qs, ks in qs_groups.items():
+            needed = {int(L[k]) for k in ks}
+            max_L = max(needed)
+            tails: dict[int, np.ndarray] = {}
+            pmf = pmfs[qs]
+            if 1 in needed:
+                tails[1] = np.cumsum(pmf[::-1])[::-1]
+            for cur_L in range(2, max_L + 1):
+                pmf = np.convolve(pmf, pmfs[qs + cur_L - 1])
+                if cur_L in needed:
+                    tails[cur_L] = np.cumsum(pmf[::-1])[::-1]
+            for k in ks:
+                lk = int(L[k])
+                tail = tails[lk]
+                per = (float(score[k]) / lk + 1.0) * 0.5
+                if per < 0.0:
+                    per = 0.0
+                elif per > 1.0:
+                    per = 1.0
+                b_max = lk * (_PCC_BINS - 1)
+                b = int(math.floor(per * b_max + 0.5))
+                if b < 0:
+                    b = 0
+                elif b > b_max:
+                    b = b_max
+                if b < len(tail):
+                    p = float(tail[b])
+                    if p < 0.0:
+                        p = 0.0
+                    elif p > 1.0:
+                        p = 1.0
+                else:
+                    p = 0.0
+                pv = p * int(ntested[k])
+                out[k] = 1.0 if pv > 1.0 else pv
     return out
 
 
@@ -1049,6 +1283,7 @@ def compare_motifs_lite(
     background: Any = None,
     matrix_out: Literal["score", "pvalue", "qvalue"] = "score",
     pseudocount: float = UM_PSEUDOCOUNT,
+    n_jobs: int | None = None,
 ) -> pd.DataFrame:
     """Fast PCC motif comparison with Tomtom-style p- and q-values.
 
@@ -1113,6 +1348,8 @@ def compare_motifs_lite(
         raise ValueError("min_overlap must be a positive integer")
     if null not in ("empirical", "parametric"):
         raise ValueError("null must be 'empirical' or 'parametric'")
+    if matrix_out not in ("score", "pvalue", "qvalue"):
+        raise ValueError(f"matrix_out must be 'score', 'pvalue' or 'qvalue', got {matrix_out!r}")
     bkg = np.full(4, 0.25) if background is None else check_background(background)
     qm = as_motif_list(motifs)
     matrix_mode = targets is None
@@ -1124,39 +1361,69 @@ def compare_motifs_lite(
     qlab = motif_labels(qm)
     tlab = qlab if matrix_mode else motif_labels(tm)
 
-    def flat(mats):
+    def flat_norm(mats):
+        norms = [_norm_cols(x) for x in mats]
         offs = np.zeros(len(mats) + 1, dtype=np.int64)
         np.cumsum([len(x) for x in mats], out=offs[1:])
-        return np.ascontiguousarray(np.concatenate(mats)), offs
+        return norms, np.ascontiguousarray(np.concatenate(norms)), offs
 
-    qf, qoff = flat(qmats)
-    tf, toff = flat(tmats)
+    qnorms, qnf, qoff = flat_norm(qmats)
+    qnorms_rc = [np.ascontiguousarray(x[::-1, ::-1]) for x in qnorms]
+    qnf_rc = np.ascontiguousarray(np.concatenate(qnorms_rc))
+    if matrix_mode:
+        tnf, toff = qnf, qoff
+    else:
+        _, tnf, toff = flat_norm(tmats)
     nq, nt = len(qmats), len(tmats)
+    n = nq * nt
+    jobs = _resolve_jobs(n_jobs)
+    mo_int = int(min_overlap)
+    rc_bool = bool(rc)
+
+    def run_align(qi_arr, ti_arr, out_s, out_l, out_o, out_st, out_qs, out_nt):
+        m = len(qi_arr)
+        threads = min(jobs, max(1, m // 256))
+        bounds = np.linspace(0, m, threads + 1).astype(np.int64)
+
+        def work(c):
+            a, b = bounds[c], bounds[c + 1]
+            _lite_align(qnf, qnf_rc, qoff, tnf, toff, qi_arr[a:b], ti_arr[a:b],
+                        mo_int, rc_bool, out_s[a:b], out_l[a:b], out_o[a:b],
+                        out_st[a:b], out_qs[a:b], out_nt[a:b])
+
+        if threads == 1:
+            work(0)
+        else:
+            with ThreadPoolExecutor(threads) as ex:
+                list(ex.map(work, range(threads)))
+
     qi = np.repeat(np.arange(nq, dtype=np.int64), nt)
     ti = np.tile(np.arange(nt, dtype=np.int64), nq)
-    n = len(qi)
-    score = np.empty(n)
-    L = np.zeros(n, dtype=np.int64)
-    off = np.zeros(n, dtype=np.int64)
-    strand = np.zeros(n, dtype=np.int64)
-    qstart = np.zeros(n, dtype=np.int64)
-    ntested = np.zeros(n, dtype=np.int64)
-    _lite_align(qf, qoff, tf, toff, qi, ti, int(min_overlap), bool(rc), score, L, off, strand,
-                qstart, ntested)
+    score = np.empty(n, dtype=np.float64)
+    L = np.zeros(n, dtype=np.int32)
+    off = np.zeros(n, dtype=np.int32)
+    strand = np.zeros(n, dtype=np.int8)
+    qstart = np.zeros(n, dtype=np.int32)
+    ntested = np.zeros(n, dtype=np.int32)
+    run_align(qi, ti, score, L, off, strand, qstart, ntested)
 
     need_p = not matrix_mode or matrix_out != "score"
     pvals = np.full(n, np.nan)
     qvals = np.full(n, np.nan)
     if need_p:
         if null == "empirical":
-            null_cols, null_w = tf, np.full(len(tf), 1.0 / len(tf))
+            null_norm_T = np.ascontiguousarray(tnf.T)
+            null_w = np.full(len(tnf), 1.0 / len(tnf))
         else:
             null_cols, null_w = _enum_cols(bkg)
+            null_norm_T = np.ascontiguousarray(_norm_cols(null_cols).T)
+
         for k in range(nq):
             sl = slice(k * nt, (k + 1) * nt)
-            pvals[sl] = _lite_pvalues(qmats[k], strand[sl], qstart[sl], L[sl], score[sl],
-                                      ntested[sl], null_cols, null_w)
-            qvals[sl] = _bh(pvals[sl])
+            pv = _lite_pvalues(qnorms[k], qnorms_rc[k], strand[sl], qstart[sl], L[sl],
+                               score[sl], ntested[sl], null_norm_T, null_w)
+            pvals[sl] = pv
+            qvals[sl] = _bh(pv)
     with np.errstate(divide="ignore", invalid="ignore"):
         mean_pcc = np.where(L > 0, score / np.maximum(L, 1), np.nan)
 
@@ -1167,14 +1434,20 @@ def compare_motifs_lite(
     keep = np.flatnonzero((qvals <= qvalue) & (L > 0))
     rows = []
     for k in keep:
-        wq = len(qmats[qi[k]])
-        q_orig = qstart[k] if strand[k] == 0 else wq - 1 - (qstart[k] + L[k] - 1)
+        iq = int(qi[k])
+        it = int(ti[k])
+        wq = len(qmats[iq])
+        qs_k = int(qstart[k])
+        l_k = int(L[k])
+        off_k = int(off[k])
+        st_k = int(strand[k])
+        q_orig = qs_k if st_k == 0 else wq - 1 - (qs_k + l_k - 1)
         rows.append({
-            "query": qlab[qi[k]], "query_i": int(qi[k]), "target": tlab[ti[k]], "target_i": int(ti[k]),
-            "offset": int(off[k]), "strand": "-" if strand[k] == 1 else "+", "overlap": int(L[k]),
+            "query": qlab[iq], "query_i": iq, "target": tlab[it], "target_i": it,
+            "offset": off_k, "strand": "-" if st_k == 1 else "+", "overlap": l_k,
             "score": mean_pcc[k],
-            "query_consensus": _iupac_range(qmats[qi[k]], int(q_orig), int(L[k])),
-            "target_consensus": _iupac_range(tmats[ti[k]], max(0, -int(off[k])), int(L[k])),
+            "query_consensus": _iupac_range(qmats[iq], q_orig, l_k),
+            "target_consensus": _iupac_range(tmats[it], max(0, -off_k), l_k),
             "pvalue": pvals[k], "qvalue": qvals[k],
         })
     cols = ["query", "query_i", "target", "target_i", "offset", "strand", "overlap", "score",

@@ -14,6 +14,7 @@ import json
 import mmap
 import os
 import re
+import threading
 import warnings
 from collections.abc import Iterator
 from typing import Any
@@ -42,16 +43,25 @@ class FastaFile:
 
     def __init__(self, path: str | os.PathLike, write_index: bool = True):
         self.path = os.fspath(path)
-        if self.path.endswith((".gz", ".bgz", ".bz2", ".xz")):
+        if self.path.lower().endswith((".gz", ".bgz", ".bz2", ".xz")):
             raise ValueError(
                 f"{self.path} is compressed; decompress it first or pass a pysam.FastaFile / "
                 "pyfaidx.Fasta object as the genome"
             )
         self._fh = open(self.path, "rb")
-        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ) if os.path.getsize(self.path) else b""
-        self._key = _file_key(self.path)
-        self.index = _load_index(self.path, self._mm, self._key, write_index)
-        self._bg: np.ndarray | None = None
+        self._mm: mmap.mmap | bytes = b""
+        try:
+            self._mm = (
+                mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+                if os.path.getsize(self.path)
+                else b""
+            )
+            self._key = _file_key(self.path)
+            self.index = _load_index(self.path, self._mm, self._key, write_index)
+            self._bg: np.ndarray | None = None
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         if not self._fh.closed:
@@ -121,8 +131,13 @@ class FastaFile:
         if self._bg is None:
             cached = _cache_read(self._key, "counts.json")
             if cached is not None:
-                self._bg = np.asarray(json.loads(cached), dtype=np.float64)
-            else:
+                try:
+                    arr = np.asarray(json.loads(cached), dtype=np.float64)
+                    if arr.shape == (4,) and np.isfinite(arr).all() and (arr >= 0).all():
+                        self._bg = arr
+                except (ValueError, TypeError):
+                    pass
+            if self._bg is None:
                 self._bg = self._count_bases()
                 _cache_write(self._key, "counts.json", json.dumps(self._bg.tolist()))
         return self._bg.copy()
@@ -157,8 +172,17 @@ def _read_fai(path: str) -> dict[str, tuple[int, int, int, int]]:
 
 
 def _write_fai(index: dict, path: str) -> None:
-    with open(path, "w") as fh:
-        fh.write(_fai_text(index))
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(_fai_text(index))
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 _CHUNK = 1 << 26
@@ -186,6 +210,7 @@ def _build_fai(mm) -> dict[str, tuple[int, int, int, int]]:
     if not heads:
         return index
     arr = np.frombuffer(mm, dtype=np.uint8)
+    ends = None
     try:
         for k, h in enumerate(heads):
             e = heads[k + 1] if k + 1 < len(heads) else size
@@ -217,6 +242,7 @@ def _build_fai(mm) -> dict[str, tuple[int, int, int, int]]:
             if ok:
                 ends = arr[s + lw - 1 : s + breaks * lw : lw]
                 ok = len(ends) == breaks and bool((ends == 10).all())
+                ends = None
                 if ok and term == 2:
                     ok = bool((arr[s + lw - 2 : s + breaks * lw : lw] == 13).all())
                 if ok:
@@ -227,6 +253,7 @@ def _build_fai(mm) -> dict[str, tuple[int, int, int, int]]:
                 raise ValueError(f"sequence {name!r} has lines of unequal length; cannot index")
             index[name] = (length, s, lb, lw)
     finally:
+        ends = None
         del arr
     return index
 
@@ -235,13 +262,13 @@ def _index_consistent(index: dict, mm) -> bool:
     """Cheap check that an existing .fai still describes this file."""
     size = len(mm)
     for length, offset, lb, lw in index.values():
-        if offset > size or (offset > 0 and mm[offset - 1 : offset] != b"\n"):
+        if length < 0 or offset < 0 or offset > size or (offset > 0 and mm[offset - 1 : offset] != b"\n"):
             return False
         if length:
             if lb <= 0 or lw < lb:
                 return False
-            end = offset + (length // lb) * lw + length % lb
-            if end > size or (end < size and mm[end : end + 1] not in (b"\n", b"\r", b">")):
+            last_end = offset + ((length - 1) // lb) * lw + (length - 1) % lb + 1
+            if last_end > size or (last_end < size and mm[last_end : last_end + 1] not in (b"\n", b"\r", b">")):
                 return False
     return True
 
@@ -270,14 +297,18 @@ def _cache_read(key: str, suffix: str) -> str | None:
 
 
 def _cache_write(key: str, suffix: str, text: str) -> bool:
+    tmp = os.path.join(cache_dir(), f"{key}.{suffix}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         os.makedirs(cache_dir(), exist_ok=True)
-        tmp = os.path.join(cache_dir(), f"{key}.{suffix}.{os.getpid()}.tmp")
-        with open(tmp, "w") as fh:
+        with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp, os.path.join(cache_dir(), f"{key}.{suffix}"))
         return True
     except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
         return False
 
 
@@ -295,21 +326,32 @@ def _parse_fai(text: str) -> dict[str, tuple[int, int, int, int]]:
 
 
 _INDEX_MEMO: dict[str, dict] = {}
+_INDEX_LOCK = threading.Lock()
 
 
 def _load_index(path: str, mm, key: str, write: bool) -> dict:
-    if key in _INDEX_MEMO:
-        return _INDEX_MEMO[key]
+    with _INDEX_LOCK:
+        cached_idx = _INDEX_MEMO.get(key)
+    if cached_idx is not None:
+        return cached_idx
     fai = path + ".fai"
     index = None
     if os.path.exists(fai):
-        index = _read_fai(fai)
-        if os.path.getmtime(fai) < os.path.getmtime(path) and not _index_consistent(index, mm):
+        try:
+            index = _read_fai(fai)
+            if not _index_consistent(index, mm):
+                index = None
+        except (OSError, ValueError):
             index = None
     if index is None:
         cached = _cache_read(key, "fai")
         if cached is not None:
-            index = _parse_fai(cached)
+            try:
+                index = _parse_fai(cached)
+                if not _index_consistent(index, mm):
+                    index = None
+            except ValueError:
+                index = None
     if index is None:
         index = _build_fai(mm)
         if write:
@@ -323,7 +365,8 @@ def _load_index(path: str, mm, key: str, write: bool) -> dict:
                         "to a writable directory.",
                         stacklevel=3,
                     )
-    _INDEX_MEMO[key] = index
+    with _INDEX_LOCK:
+        _INDEX_MEMO[key] = index
     return index
 
 
@@ -332,9 +375,21 @@ class _Genome:
     """Uniform ``fetch`` / ``base_counts`` over the supported genome types."""
 
     def __init__(self, genome: Any):
-        if isinstance(genome, (str, os.PathLike)):
+        self._owned = isinstance(genome, (str, os.PathLike))
+        if self._owned:
             genome = FastaFile(genome)
         self.obj = genome
+        self._counts_cache: np.ndarray | None = None
+
+    def close(self) -> None:
+        if self._owned and isinstance(self.obj, FastaFile):
+            self.obj.close()
+
+    def __enter__(self) -> _Genome:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
     def fetch(self, chrom: str, start: int, end: int) -> str:
         g = self.obj
@@ -365,11 +420,13 @@ class _Genome:
     def base_counts(self) -> np.ndarray:
         if isinstance(self.obj, FastaFile):
             return self.obj.base_counts()
-        counts = np.zeros(4)
-        for seq in self.sequences():
-            counts += np.bincount(_LUT[np.frombuffer(seq.encode("ascii", "replace"), np.uint8)],
-                                  minlength=INVALID + 1)[:INVALID]
-        return counts
+        if self._counts_cache is None:
+            counts = np.zeros(4)
+            for seq in self.sequences():
+                counts += np.bincount(_LUT[np.frombuffer(seq.encode("ascii", "replace"), np.uint8)],
+                                      minlength=INVALID + 1)[:INVALID]
+            self._counts_cache = counts
+        return self._counts_cache.copy()
 
 
 # ---------------------------------------------------------------------- regions
@@ -448,15 +505,30 @@ def read_bed(path: str | os.PathLike) -> pd.DataFrame:
 
     rows = []
     names = []
-    opener = gzip.open if os.fspath(path).endswith(".gz") else open
-    with opener(path, "rt") as fh:
+    fpath = os.fspath(path)
+    opener = gzip.open if fpath.lower().endswith(".gz") else open
+    with opener(fpath, "rt", encoding="utf-8") as fh:
         for line in fh:
-            if not line.strip() or line.startswith(("#", "track", "browser")):
+            stripped = line.lstrip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or re.match(r"^(?:track|browser)(?:\s|$)", stripped)
+            ):
                 continue
-            f = line.rstrip("\n").split("\t")
+            f = line.rstrip("\r\n").split("\t")
+            if len(f) < 3:
+                raise ValueError(f"BED line needs at least 3 tab-separated columns: {line!r}")
             rows.append((f[0], int(f[1]), int(f[2])))
             names.append(f[3] if len(f) > 3 and f[3] not in ("", ".") else None)
-    df = pd.DataFrame(rows, columns=["chrom", "start", "end"])
+    if rows:
+        df = pd.DataFrame(rows, columns=["chrom", "start", "end"])
+    else:
+        df = pd.DataFrame({
+            "chrom": pd.Series(dtype=object),
+            "start": pd.Series(dtype=np.int64),
+            "end": pd.Series(dtype=np.int64),
+        })
     idx = region_names(df)
     if names and all(names) and len(set(names)) == len(names):
         idx = pd.Index(names)
@@ -468,14 +540,15 @@ def read_fasta(path: str | os.PathLike) -> dict[str, str]:
     """Read a (optionally gzipped) FASTA file into an ordered dict."""
     import gzip
 
-    path = os.fspath(path)
-    opener = gzip.open if path.endswith(".gz") else open
+    fpath = os.fspath(path)
+    opener = gzip.open if fpath.lower().endswith(".gz") else open
     seqs: dict[str, list[str]] = {}
     name = None
-    with opener(path, "rt") as fh:
+    with opener(fpath, "rt", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith(">"):
-                name = line[1:].split()[0] if line[1:].split() else f"seq{len(seqs)}"
+                parts = line[1:].split()
+                name = parts[0] if parts else f"seq{len(seqs)}"
                 seqs[name] = []
             elif name is not None:
                 seqs[name].append(line.strip())

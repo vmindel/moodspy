@@ -81,3 +81,27 @@ def test_works_on_scanner_output_and_validates(rng):
         mp.remove_overlaps(hits, strands="both")
     with pytest.raises(ValueError):
         mp.remove_overlaps(hits.drop(columns="score"))
+
+
+def test_remove_overlaps_validation_and_large_group():
+    base = pd.DataFrame({
+        "motif": ["m1"] * 40,
+        "seq": ["s1"] * 40,
+        "start": np.arange(40) * 2,
+        "end": np.arange(40) * 2 + 10,
+        "strand": ["+" if i % 2 == 0 else "-" for i in range(40)],
+        "score": np.linspace(5.0, 15.0, 40),
+    })
+    out = mp.remove_overlaps(base, strands="any", min_overlap=2)
+    expected = base.iloc[reference(base, "any", 2)]
+    assert out.index.tolist() == expected.index.tolist()
+
+    for bad in (
+        base.assign(seq=[np.nan] + ["s1"] * 39),
+        base.assign(strand=["?"] + ["+"] * 39),
+        base.assign(end=base["start"] - 1),
+    ):
+        with pytest.raises(ValueError):
+            mp.remove_overlaps(bad)
+    with pytest.raises(ValueError):
+        mp.remove_overlaps(base, min_overlap=1.5)  # type: ignore[arg-type]

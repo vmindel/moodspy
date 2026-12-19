@@ -82,3 +82,38 @@ def test_p_cutoff_one_scores_every_placement(rng):
                 assert res.scores[i, j] == pytest.approx(best)
     with pytest.raises(ValueError):
         mp.match_motifs(motifs, seqs, p_cutoff=1.5)
+
+
+def test_threshold_validation_and_uniform_motif():
+    # Length-0, non-finite, bad precision, bad n_jobs=-1
+    with pytest.raises(ValueError):
+        mp.threshold_from_p(np.zeros((4, 0)), 1e-3)
+    with pytest.raises(ValueError):
+        mp.threshold_from_p(np.full((4, 3), np.nan), 1e-3)
+    with pytest.raises(ValueError):
+        mp.threshold_from_p(np.full((4, 3), -np.inf), 1e-3)
+    with pytest.raises(ValueError):
+        mp.threshold_from_p(np.zeros((4, 3)), 1e-3, precision=0.0)
+    with pytest.raises(ValueError):
+        mp.pvalues_from_scores(np.zeros((4, 0)), [0.0])
+
+    # n_jobs=-1 / None no longer crashes ThreadPoolExecutor
+    pwms = [mp.Motif.from_counts(np.eye(4) * 10).log_odds()] * 3
+    np.testing.assert_array_equal(
+        mp.thresholds_from_p(pwms, 1e-3, n_jobs=-1),
+        mp.thresholds_from_p(pwms, 1e-3, n_jobs=1),
+    )
+
+    # Completely uniform motif yields a finite threshold (not -inf)
+    uni = mp.Motif.from_counts(np.ones((4, 6)))
+    thr = mp.threshold_from_p(uni.log_odds(), 5e-5)
+    assert np.isfinite(thr) and thr < 0.0
+
+    # +-inf and extreme scores in pvalues_from_scores and _lookup_pvalues_flat
+    pwm = mp.Motif.from_counts(np.eye(4) * 10).log_odds()
+    pv = mp.pvalues_from_scores(pwm, [-np.inf, -1e308, 1e308, np.inf, np.nan])
+    assert pv[0] == pytest.approx(1.0) and pv[1] == pytest.approx(1.0)
+    assert 0.0 < pv[2] == pv[3] < 0.05
+    assert np.isnan(pv[4])
+    with pytest.raises(ValueError):
+        mp.threshold_from_p(pwm, True)  # type: ignore[arg-type]

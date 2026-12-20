@@ -318,3 +318,17 @@ def test_implant_motifs_validation_and_short_seq_warning():
     with pytest.warns(UserWarning, match="longer than"):
         out2, truth2 = mp.implant_motifs(motif, ["ACG"], positions=[[0]], rng=0)
     assert out2 == ["ACG"] and truth2.empty
+
+
+def test_shuffle_sequences_replicates():
+    seqs = ["AACGTTGCACGTATGC", "TGCAGTCAACGTTAGC"]
+    reps = mp.shuffle_sequences(seqs, k=2, rng=0, n=4)
+    assert len(reps) == 4
+    assert all(isinstance(r, list) and len(r) == 2 for r in reps)
+    assert len({r[0] for r in reps}) > 1
+    ref_bkg = mp.get_bkg(seqs, k=2)["count"]
+    for r in reps:
+        np.testing.assert_array_equal(mp.get_bkg(r, k=2)["count"], ref_bkg)
+    assert mp.shuffle_sequences([], k=2, n=3) == [[], [], []]
+    with pytest.raises(ValueError):
+        mp.shuffle_sequences(seqs, k=2, n=0)

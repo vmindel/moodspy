@@ -28,6 +28,10 @@ ScoreStrat = Literal["sum", "a.mean", "g.mean", "median", "wa.mean", "wg.mean", 
 _METHODS = {"EUCL": 1, "KL": 2, "HELL": 3, "SEUCL": 5, "MAN": 6, "PCC": 7, "SW": 8,
             "ALLR": 9, "BHAT": 10, "ALLR_LL": 11, "WEUCL": 12, "WPCC": 13}
 _SIMILARITIES = {"PCC", "WPCC", "SW", "ALLR", "BHAT", "ALLR_LL"}
+#: Comparison metrics where higher values indicate greater similarity.
+SIMILARITY_METHODS: frozenset[str] = frozenset(_SIMILARITIES)
+#: Comparison metrics where lower values indicate greater similarity (distances).
+DISTANCE_METHODS: frozenset[str] = frozenset(_METHODS) - SIMILARITY_METHODS
 _STRATS = {"sum": 1, "a.mean": 2, "g.mean": 3, "median": 4, "wa.mean": 5, "wg.mean": 6, "fzt": 7}
 # Metrics that get +0.01 on every matrix entry to avoid log(0) (universalmotif's klfix).
 _PSEUDO_METHODS = {"KL", "ALLR", "ALLR_LL"}

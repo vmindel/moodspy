@@ -49,6 +49,26 @@ def test_install(tmp_path, capsys):
     assert main(["--print-path"]) == 0
     assert capsys.readouterr().out.strip().endswith(str(SKILL))
 
+    # Safety guards: refuse wiping a non-empty non-skill directory (e.g. ~/.claude/skills)
+    parent = tmp_path / "skills"
+    (parent / "other_skill").mkdir()
+    with pytest.raises(ValueError, match="SKILL.md"):
+        install_skill(parent, force=True)
+    assert main(["--dest", str(parent), "--force"]) == 1
+    assert (parent / "other_skill").is_dir()
+
+    # Refuse overlapping bundled skill directory
+    with pytest.raises(ValueError, match="overlaps"):
+        install_skill(SKILL, force=True)
+
+    # Replacing a symlink or regular file works safely with --force
+    link = tmp_path / "moodspy_link"
+    link.symlink_to(tmp_path / "nonexistent_target")
+    with pytest.raises(FileExistsError):
+        install_skill(link)
+    installed = install_skill(link, force=True)
+    assert installed.is_dir() and not installed.is_symlink() and (installed / "SKILL.md").is_file()
+
 
 def test_check_hits_script_passes():
     script = SKILL / "scripts" / "check_hits.py"

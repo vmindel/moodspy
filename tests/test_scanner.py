@@ -155,3 +155,36 @@ def test_p_cutoff_one_dense_fast_path_matches_table(rng):
     p2 = sc_tab.scan(seqs)
     assert p1[["seq", "motif", "start", "end", "strand"]].equals(p2[["seq", "motif", "start", "end", "strand"]])
     np.testing.assert_allclose(p1["score"], p2["score"], atol=1e-10)
+
+
+def test_scanner_preencoded_uint8_arrays(rng):
+    motifs = mp.example_motifs()
+    seqs = ["".join(rng.choice(list("ACGTN"), size=80, p=[0.24, 0.24, 0.24, 0.24, 0.04])) for _ in range(25)]
+    codes_2d = np.stack([mp._alphabet.encode(s) for s in seqs])
+    sc = mp.Scanner(motifs, p_cutoff=1e-3, n_jobs=2)
+
+    # 2-D uint8 matches string input identically for scan, summarize, tracks
+    assert sc.scan(codes_2d).equals(sc.scan(seqs))
+    c1, s1 = sc.summarize(codes_2d)
+    c2, s2 = sc.summarize(seqs)
+    np.testing.assert_array_equal(c1.toarray(), c2.toarray())
+    np.testing.assert_allclose(s1.toarray(), s2.toarray())
+    assert sc.tracks(codes_2d, pvalues=False).equals(sc.tracks(seqs, pvalues=False))
+
+    # 1-D array and int64 array with negative masked values (-1 -> invalid)
+    assert sc.scan(codes_2d[0]).equals(sc.scan([seqs[0]]))
+    int_codes = codes_2d.astype(np.int64)
+    int_codes[int_codes == 4] = -1
+    assert sc.scan(int_codes).equals(sc.scan(seqs))
+
+    # Empty (0, L), (N, 0), (0, 0) arrays and invalid dtypes/ndims
+    assert sc.scan(np.empty((0, 80), dtype=np.uint8)).empty
+    assert sc.scan(np.empty((3, 0), dtype=np.uint8)).empty
+    assert sc.scan(np.empty((0, 0), dtype=np.uint8)).empty
+    c_empty, _ = sc.summarize(np.empty((3, 0), dtype=np.uint8))
+    assert c_empty.shape == (3, sc.n_motifs) and c_empty.nnz == 0
+    assert sc.tracks(np.empty((3, 0), dtype=np.uint8), pvalues=False).empty
+    with pytest.raises(ValueError, match="integer"):
+        sc.scan(np.zeros((2, 20), dtype=np.float32))
+    with pytest.raises(ValueError, match="1-D or 2-D"):
+        sc.scan(np.zeros((2, 3, 20), dtype=np.uint8))

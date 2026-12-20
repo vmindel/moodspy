@@ -11,6 +11,8 @@ mp.motif_ic(m, pseudocount=1.0, background=None, relative_entropy=False)  # bits
 mp.icm(m, ...)                        # (4, L) letter heights; mp.average_ic(motifs, "a.mean")
 mp.iupac_consensus(m)                 # "GGGRATTTCC" (m.consensus is argmax-only "GGGAATTTCC")
 mp.motif_table(motifs)                # DataFrame: name, id, kind, length, nsites, ic, mean_ic, consensus
+mp.motif_labels(motifs)               # unique labels with .1/.2 deduplication
+mp.SIMILARITY_METHODS / mp.DISTANCE_METHODS   # frozenset of compare_motifs metric directions
 mp.trim_motifs(motifs, min_ic=0.25, trim_from="both")   # list; fully trimmed ones dropped + warning (raises if all drop)
 mp.create_motif("TGASTCA" | ["ACGT", ...] | 12, nsites=100, name=, rng=)
 mp.shuffle_motifs(motifs, k=2, rng=)  # pooled column shuffle (null motifs)
@@ -28,7 +30,7 @@ mp.motif_tree(motifs, *, method="EUCL", linkage="complete", ...)  # MotifTree (>
 tree.linkage; tree.distances; tree.clusters(threshold= | n_clusters=); tree.leaves(); tree.plot()
 
 mp.get_bkg(seqs, k=(1, 2, 3), *, rc=False, pseudocount=0, merge=True, meme_file=None)
-mp.shuffle_sequences(seqs, k=1, method="euler", rng=None)   # "euler" | "markov" | "linear"
+mp.shuffle_sequences(seqs, k=1, method="euler", rng=None, *, n=None)  # n= -> list of n replicates
 mp.create_sequences(n=100, length=100, freqs=None, rng=None)  # freqs: 4 probs, {klet: p}, get_bkg table
 seqs2, truth = mp.implant_motifs(motifs, seqs, *, n_per_seq=1, rate=None, positions=None,
                                  strand="both", centre_bias=1, min_spacing=0, max_retries=100, rng=None)

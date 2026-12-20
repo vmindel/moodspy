@@ -3,8 +3,10 @@
 ## `moodspy scan`
 
 ```text
-usage: moodspy scan [-h] -m MOTIFS (-s SEQUENCES | -r REGIONS) [-g GENOME]
-                    [-p P_CUTOFF] [--bg BG] [--out {positions,matches,counts,scores}]
+usage: moodspy scan [-h] -m MOTIFS [--format {jaspar,pfm,meme,homer,hocomoco,transfac}]
+                    (-s SEQUENCES | -r REGIONS) [-g GENOME] [-p P_CUTOFF] [--bg BG]
+                    [--out {positions,matches,counts,scores}] [--remove-overlaps]
+                    [--strands {opposite,any}] [--min-overlap MIN_OVERLAP]
                     [-w WINDOW] [--pseudocount PSEUDOCOUNT] [--motifmatchr-compat]
                     [-j JOBS] [-o OUTPUT]
 ```
@@ -12,12 +14,16 @@ usage: moodspy scan [-h] -m MOTIFS (-s SEQUENCES | -r REGIONS) [-g GENOME]
 | option | meaning |
 |---|---|
 | `-m, --motifs` | motif file (JASPAR, MEME, HOMER, HOCOMOCO, TRANSFAC, PFM; `.gz` supported) |
+| `--format` | override automatic motif file format detection (`jaspar`, `pfm`, `meme`, `homer`, `hocomoco`, `transfac`) |
 | `-s, --sequences` | FASTA file of sequences to scan |
 | `-r, --regions` | BED file of regions (requires `--genome`) |
 | `-g, --genome` | genome FASTA |
 | `-p, --p-cutoff` | p-value cutoff (default `5e-5`) |
 | `--bg` | `subject`, `genome`, `even` or `A,C,G,T` frequencies |
 | `--out` | `positions` (one row per hit, default) or a `matches` / `counts` / `scores` table (sequences × motifs) |
+| `--remove-overlaps` | collapse overlapping hits per `(seq, motif)` (`--out positions` only) |
+| `--strands` | overlap mode for `--remove-overlaps`: `opposite` (default) or `any` |
+| `--min-overlap` | minimum shared bases for `--remove-overlaps` (default `1`) |
 | `-w, --window` | lookup window size, 1-12 (affects speed, not the hits; default: automatic) |
 | `--pseudocount` | pseudocount for count matrices (default 0.8) |
 | `--motifmatchr-compat` | reproduce motifmatchr scores exactly |
@@ -35,7 +41,8 @@ Scores the selected motifs at every position (1 bp step, no threshold), for plot
 affinity along peaks. See [Motif score tracks](../tutorials/peaks-and-genomes.md#motif-score-tracks).
 
 ```text
-usage: moodspy track [-h] -m MOTIFS [--select SELECT] (-s SEQUENCES | -r REGIONS)
+usage: moodspy track [-h] -m MOTIFS [--format {jaspar,pfm,meme,homer,hocomoco,transfac}]
+                     [--select SELECT] (-s SEQUENCES | -r REGIONS)
                      [-g GENOME] [--bg BG] [--strand {best,both,+,-}] [-p P_CUTOFF]
                      [--pseudocount PSEUDOCOUNT] [--motifmatchr-compat] [-j JOBS]
                      [-o OUTPUT] [--bedgraph] [--value {score,pvalue,neglog10p}]

@@ -17,9 +17,11 @@ from .io import (
     write_meme,
 )
 from .match import MotifMatches, match_motifs
-from .motifs import Motif, check_background
+from .motifs import Motif, check_background, motif_labels
 from .scanner import Scanner
 from .compare import (
+    DISTANCE_METHODS,
+    SIMILARITY_METHODS,
     MotifAlignment,
     MotifTree,
     align_motifs,
@@ -61,11 +63,13 @@ except PackageNotFoundError:  # running from a source tree
     __version__ = "0.1.0"
 
 __all__ = [
+    "DISTANCE_METHODS",
     "FastaFile",
     "Motif",
     "MotifAlignment",
     "MotifMatches",
     "MotifTree",
+    "SIMILARITY_METHODS",
     "Scanner",
     "align_motifs",
     "average_ic",
@@ -85,6 +89,7 @@ __all__ = [
     "merge_motifs",
     "merge_similar",
     "motif_ic",
+    "motif_labels",
     "motif_table",
     "motif_tracks",
     "motif_tree",

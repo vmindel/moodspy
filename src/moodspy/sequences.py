@@ -724,6 +724,8 @@ def shuffle_sequences(
     k: int = 1,
     method: Literal["euler", "markov", "linear"] = "euler",
     rng: RngLike = None,
+    *,
+    n: int | None = None,
 ) -> Any:
     """Shuffle sequences while keeping their k-let composition.
 
@@ -746,13 +748,19 @@ def shuffle_sequences(
         those (fast, but only keeps the counts of those k-mers).
     rng
         Seed or ``numpy.random.Generator``.
+    n
+        Optional number of independent shuffled replicates to return (as a
+        ``list`` of containers, reusing the encoded input buffer once across
+        all replicates). When ``None`` (default), a single container matching
+        ``seqs`` is returned.
     """
     if method not in ("euler", "markov", "linear"):
         raise ValueError("method must be 'euler', 'markov' or 'linear'")
     k_int = _as_int(k, "k", 1)
+    n_rep = None if n is None else _as_int(n, "n", 1)
     lst, _, pack = _unpack(seqs)
     if not lst:
-        return pack([])
+        return pack([]) if n_rep is None else [pack([]) for _ in range(n_rep)]
     if min(len(s) for s in lst) < k_int:
         raise ValueError("k must not exceed the length of the shortest sequence")
     gen = as_rng(rng)
@@ -769,9 +777,16 @@ def shuffle_sequences(
         mode = 3
     else:
         mode = 4
-    _shuffle_batch(buf, out_buf, offsets, k_int, mode, _next_seed(gen))
-    raw_out = out_buf.tobytes()
-    return pack([raw_out[offsets[i] : offsets[i + 1]].decode("latin-1") for i in range(len(lst))])
+    if n_rep is None:
+        _shuffle_batch(buf, out_buf, offsets, k_int, mode, _next_seed(gen))
+        raw_out = out_buf.tobytes()
+        return pack([raw_out[offsets[i] : offsets[i + 1]].decode("latin-1") for i in range(len(lst))])
+    reps = []
+    for _ in range(n_rep):
+        _shuffle_batch(buf, out_buf, offsets, k_int, mode, _next_seed(gen))
+        raw_out = out_buf.tobytes()
+        reps.append(pack([raw_out[offsets[i] : offsets[i + 1]].decode("latin-1") for i in range(len(lst))]))
+    return reps
 
 
 # ---------------------------------------------------------------------- random sequences

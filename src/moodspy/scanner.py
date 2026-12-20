@@ -246,7 +246,7 @@ class Scanner:
     # ------------------------------------------------------------------ scanning
     def _prepare(
         self,
-        seqs: Sequence[str],
+        seqs: Sequence[str] | np.ndarray,
         split_length: int,
         encoded: tuple[np.ndarray, np.ndarray] | None = None,
     ):
@@ -254,6 +254,9 @@ class Scanner:
             raise ValueError(f"split_length must be positive, got {split_length}")
         if encoded is not None:
             codes, offsets = encoded
+            n_seqs = offsets.shape[0] - 1
+        elif isinstance(seqs, np.ndarray):
+            codes, offsets = _encode_array(seqs)
             n_seqs = offsets.shape[0] - 1
         else:
             codes, offsets = encode_many(seqs)
@@ -313,12 +316,17 @@ class Scanner:
 
     def scan(
         self,
-        seqs: Sequence[str],
+        seqs: Sequence[str] | np.ndarray,
         *,
         split_length: int = SPLIT_LENGTH,
         _encoded: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> pd.DataFrame:
         """All hits as a DataFrame.
+
+        ``seqs`` may be a DNA string, a sequence of strings, or a pre-encoded
+        1-D ``(length,)`` / 2-D ``(n_seqs, length)`` integer array using
+        ``A=0, C=1, G=2, T=3`` and ``>= 4`` (or ``< 0``) for invalid/masked
+        bases.
 
         Columns: ``seq`` (sequence index), ``motif`` (label), ``start``,
         ``end`` (0-based, half-open, on the forward strand), ``strand`` and
@@ -328,7 +336,13 @@ class Scanner:
             raise ValueError(f"split_length must be positive, got {split_length}")
         if isinstance(seqs, str):
             seqs = [seqs]
-        n_seqs = (_encoded[1].shape[0] - 1) if _encoded is not None else len(seqs)
+        if _encoded is not None:
+            n_seqs = _encoded[1].shape[0] - 1
+        elif isinstance(seqs, np.ndarray):
+            _check_encoded_array(seqs)
+            n_seqs = 1 if seqs.ndim == 1 else seqs.shape[0]
+        else:
+            n_seqs = len(seqs)
         if n_seqs == 0:
             return pd.DataFrame(
                 {
@@ -378,19 +392,28 @@ class Scanner:
 
     def summarize(
         self,
-        seqs: Sequence[str],
+        seqs: Sequence[str] | np.ndarray,
         *,
         split_length: int = SPLIT_LENGTH,
         _encoded: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[sp.csr_matrix, sp.csr_matrix]:
         """Hit counts and best hit score per (sequence, motif), both strands.
 
+        Accepts the same ``seqs`` inputs as [`scan`][moodspy.Scanner.scan],
+        including pre-encoded 1-D/2-D integer arrays.
+
         Returns two ``(n_seqs, n_motifs)`` CSR matrices: integer counts and
         float max scores (absent entries mean no hit).
         """
         if isinstance(seqs, str):
             seqs = [seqs]
-        n_seqs = (_encoded[1].shape[0] - 1) if _encoded is not None else len(seqs)
+        if _encoded is not None:
+            n_seqs = _encoded[1].shape[0] - 1
+        elif isinstance(seqs, np.ndarray):
+            _check_encoded_array(seqs)
+            n_seqs = 1 if seqs.ndim == 1 else seqs.shape[0]
+        else:
+            n_seqs = len(seqs)
         codes, _, run, units = self._prepare(seqs, split_length, encoded=_encoded)
         if self._all_pass and self.w is None:
             parts = self._run_dense(_kernels.dense_summary, codes, run, units)
@@ -417,7 +440,7 @@ class Scanner:
 
     def tracks(
         self,
-        seqs: Sequence[str],
+        seqs: Sequence[str] | np.ndarray,
         *,
         strand: Literal["best", "both", "+", "-"] = "best",
         pvalues: bool = True,
@@ -561,6 +584,27 @@ def _pack_tails(tails: list[tuple[np.ndarray, int]]) -> tuple[np.ndarray, np.nda
     tail_flat = np.concatenate([t[0] for t in tails])
     score_off = np.array([t[1] for t in tails], dtype=np.int64)
     return tail_flat, tail_off, tail_len, score_off
+
+
+def _check_encoded_array(arr: np.ndarray) -> None:
+    if arr.ndim not in (1, 2):
+        raise ValueError(f"encoded sequence array must be 1-D or 2-D, got shape {arr.shape}")
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"encoded sequence array must have integer dtype, got {arr.dtype}")
+
+
+def _encode_array(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Convert a 1-D ``(L,)`` or 2-D ``(n_seqs, L)`` integer array to ``(codes, offsets)``."""
+    _check_encoded_array(arr)
+    if arr.dtype == np.uint8:
+        u8 = np.ascontiguousarray(arr)
+    else:
+        c = np.ascontiguousarray(arr)
+        u8 = np.where((c >= 0) & (c < 4), c, 4).astype(np.uint8)
+    if u8.ndim == 1:
+        return u8, np.array([0, u8.shape[0]], dtype=np.int64)
+    n_seqs, length = u8.shape
+    return u8.ravel(), np.arange(n_seqs + 1, dtype=np.int64) * length
 
 
 def _window_position(ed: np.ndarray, w: int) -> int:

@@ -20,8 +20,11 @@ scanning many batches with the same motifs and background.
   name. `match_motifs` maps it to names.
 - `thresholds=[...]` (one per motif) bypasses p-values. It is useful for
   fixed score cutoffs, and then `sc.p_cutoff` is `None`.
-- `seqs` is a list of str; a single str is wrapped. Regions are not handled
-  here, so fetch them first, e.g. `mp.FastaFile(...).fetch(...)`.
+- `seqs` is a list of str (a single str is wrapped) or a pre-encoded
+  1-D `(length,)` / 2-D `(n_seqs, length)` integer array (`A=0, C=1,
+  G=2, T=3`, invalid `>= 4` or `< 0`; C-contiguous `uint8` is zero-copy).
+  Regions are not handled here, so fetch them first, e.g.
+  `mp.FastaFile(...).fetch(...)`.
 
 ## Speed knobs
 

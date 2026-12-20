@@ -22,6 +22,20 @@ DNA_COLOURS = {"A": "#109648", "C": "#255C99", "G": "#F7B32B", "T": "#D62839"}
 
 LogoType = Literal["ICM", "PPM", "PWM"]
 
+_TREE_ONLY_KEYS = frozenset({"linkage", "use_type"})
+_ALIGN_ONLY_KEYS = frozenset({"anchor"})
+_SHARED_COMPARE_KEYS = frozenset({
+    "method",
+    "try_rc",
+    "min_overlap",
+    "min_mean_ic",
+    "min_position_ic",
+    "relative_entropy",
+    "normalise_scores",
+    "score_strat",
+    "n_jobs",
+})
+
 
 def _plt():
     try:
@@ -41,16 +55,22 @@ def _glyph(letter: str, font: str):
     return path, ext
 
 
-def _draw_letter(ax, letter, x, y, width, height, colour, font):
-    from matplotlib.patches import PathPatch
+def _append_letter(paths, facecolors, letter, x, y, width, height, colour, font):
     from matplotlib.transforms import Affine2D
 
     if height <= 0:
         return
     path, ext = _glyph(letter, font)
-    tr = (Affine2D().translate(-ext.x0, -ext.y0)
-          .scale(width / ext.width, height / ext.height).translate(x, y))
-    ax.add_patch(PathPatch(tr.transform_path(path), facecolor=colour, edgecolor="none", lw=0))
+    if ext.width <= 0 or ext.height <= 0:
+        return
+    tr = (
+        Affine2D()
+        .translate(-ext.x0, -ext.y0)
+        .scale(width / ext.width, height / ext.height)
+        .translate(x, y)
+    )
+    paths.append(tr.transform_path(path))
+    facecolors.append(colour)
 
 
 def _heights(motif, kind: LogoType, pseudocount: float, background=None, relative_entropy=False):
@@ -64,8 +84,20 @@ def _heights(motif, kind: LogoType, pseudocount: float, background=None, relativ
     raise ValueError("kind must be 'ICM', 'PPM' or 'PWM'")
 
 
-def _draw_matrix(ax, mat, kind, colours, font, min_height, x0=0, sort=None):
-    """Draw a (4, L) height matrix with column i centred at x0 + i + 1."""
+def _collect_matrix_paths(
+    paths,
+    facecolors,
+    mat,
+    kind,
+    colours,
+    font,
+    min_height,
+    x0: float = 0.0,
+    y0: float = 0.0,
+    y_scale: float = 1.0,
+    sort=None,
+):
+    """Append transformed glyph paths for a (4, L) height matrix (column i centred at x0 + i + 1)."""
     sort = kind != "PPM" if sort is None else sort
     letters = "ACGT"
     for i in range(mat.shape[1]):
@@ -73,26 +105,68 @@ def _draw_matrix(ax, mat, kind, colours, font, min_height, x0=0, sort=None):
         order = np.argsort(col, kind="stable") if sort else np.arange(4)
         ypos, yneg = 0.0, 0.0
         for j in order:
-            h = col[j]
+            h = float(col[j])
             if abs(h) < min_height:
                 continue
             if h > 0:
-                _draw_letter(ax, letters[j], x0 + i + 0.55, ypos, 0.9, h, colours[letters[j]], font)
+                _append_letter(
+                    paths,
+                    facecolors,
+                    letters[j],
+                    x0 + i + 0.55,
+                    y0 + ypos * y_scale,
+                    0.9,
+                    h * y_scale,
+                    colours[letters[j]],
+                    font,
+                )
                 ypos += h
         for j in order[::-1]:
-            h = col[j]
+            h = float(col[j])
             if h < 0 and abs(h) >= min_height:
-                _draw_letter(ax, letters[j], x0 + i + 0.55, yneg + h, 0.9, -h, colours[letters[j]], font)
+                _append_letter(
+                    paths,
+                    facecolors,
+                    letters[j],
+                    x0 + i + 0.55,
+                    y0 + (yneg + h) * y_scale,
+                    0.9,
+                    -h * y_scale,
+                    colours[letters[j]],
+                    font,
+                )
                 yneg += h
 
 
-def _style(ax, kind, width, ymin, ymax, show_positions):
+def _add_collection(ax, paths, facecolors):
+    from matplotlib.collections import PathCollection
+
+    if not paths:
+        return None
+    col = PathCollection(paths, facecolors=facecolors, edgecolors="none", linewidths=0)
+    ax.add_collection(col)
+    return col
+
+
+def _draw_matrix(ax, mat, kind, colours, font, min_height, x0: float = 0.0, y0: float = 0.0, y_scale: float = 1.0, sort=None):
+    """Draw a (4, L) height matrix as one batched ``PathCollection``."""
+    paths: list = []
+    facecolors: list = []
+    _collect_matrix_paths(paths, facecolors, mat, kind, colours, font, min_height, x0, y0, y_scale, sort)
+    return _add_collection(ax, paths, facecolors)
+
+
+def _style(ax, kind, width, ymin, ymax, show_positions, shared_x: bool = False):
     ax.set_xlim(0.5, width + 0.5)
     ax.set_ylim(ymin, ymax)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     if show_positions:
         ax.set_xticks(range(1, width + 1))
+        if shared_x:
+            ax.tick_params(axis="x", which="both", bottom=True, labelbottom=True)
+    elif shared_x:
+        ax.tick_params(axis="x", which="both", bottom=False, labelbottom=False)
     else:
         ax.set_xticks([])
     ax.set_ylabel({"ICM": "bits", "PPM": "probability", "PWM": "log2 odds"}[kind])
@@ -135,21 +209,24 @@ def plot_logo(
     matplotlib.axes.Axes
     """
     plt = _plt()
+    m = as_motif(motif)
+    mat = _heights(m, kind, pseudocount, background, relative_entropy)
     if ax is None:
-        m = as_motif(motif)
         _, ax = plt.subplots(figsize=(max(2.5, 0.45 * m.length + 0.8), 1.8))
-    mat = _heights(motif, kind, pseudocount, background, relative_entropy)
     _draw_matrix(ax, mat, kind, colours or DNA_COLOURS, font, min_height)
     if kind == "ICM":
-        ymin, ymax = 0.0, 2.0
+        col_max = float(mat.sum(axis=0).max()) if mat.size else 0.0
+        ymin, ymax = 0.0, max(2.0, col_max * 1.05) if relative_entropy else 2.0
     elif kind == "PPM":
         ymin, ymax = 0.0, 1.0
     else:
-        ymin = min(0.0, np.minimum(mat, 0).sum(axis=0).min()) * 1.05
-        ymax = max(0.0, np.maximum(mat, 0).sum(axis=0).max()) * 1.05
+        ymin = float(min(0.0, np.minimum(mat, 0).sum(axis=0).min())) * 1.05
+        ymax = float(max(0.0, np.maximum(mat, 0).sum(axis=0).max())) * 1.05
+        if ymin == ymax:
+            ymin, ymax = -0.1, 0.1
     _style(ax, kind, mat.shape[1], ymin, ymax, show_positions)
     if title is None:
-        title = as_motif(motif).label
+        title = m.label
     if title:
         ax.set_title(title, fontsize=10, loc="left")
     return ax
@@ -199,12 +276,21 @@ def view_motifs(
     """
     from .compare import align_motifs
 
+    if kind not in ("ICM", "PPM"):
+        raise ValueError("kind must be 'ICM' or 'PPM'")
     plt = _plt()
     mots = as_motif_list(motifs)
     labels = motif_labels(mots)
     if align and len(mots) > 1:
-        al = align_motifs(mots, method=method, try_rc=try_rc, min_overlap=min_overlap,
-                          min_mean_ic=min_mean_ic, score_strat=score_strat, pseudocount=pseudocount)
+        al = align_motifs(
+            mots,
+            method=method,
+            try_rc=try_rc,
+            min_overlap=min_overlap,
+            min_mean_ic=min_mean_ic,
+            score_strat=score_strat,
+            pseudocount=pseudocount,
+        )
         mats = al.padded(kind, pseudocount)
         names = [lab + (rc_text if s == "-" else "") for lab, s in zip(al.table.index, al.table["strand"])]
         input_order = [labels.index(lab) for lab in al.table.index]
@@ -231,17 +317,24 @@ def view_motifs(
         with np.errstate(invalid="ignore", divide="ignore"):
             r = np.nan_to_num(np.corrcoef(flat), nan=0.0)
         np.fill_diagonal(r, 1.0)
-        perm = leaves_list(linkage(squareform(1 - r, checks=False), "complete")) if len(mats) > 2 else np.arange(len(mats))
+        dist = np.clip(1.0 - r, 0.0, 2.0)
+        np.fill_diagonal(dist, 0.0)
+        perm = leaves_list(linkage(squareform(dist, checks=False), "complete")) if len(mats) > 2 else np.arange(len(mats))
     else:
         raise ValueError("sort_by must be 'none', 'ic' or 'similarity'")
     n = len(mats)
-    fig, axes = plt.subplots(n, 1, figsize=(max(3.0, 0.45 * width + 1.0), panel_height * n),
-                             squeeze=False, sharex=True)
+    fig, axes = plt.subplots(
+        n,
+        1,
+        figsize=(max(3.0, 0.45 * width + 1.0), panel_height * n),
+        squeeze=False,
+        sharex=True,
+    )
+    ymax = 2.0 if kind == "ICM" else 1.0
     for row, k in enumerate(perm):
         ax = axes[row, 0]
         _draw_matrix(ax, mats[k], kind, colours or DNA_COLOURS, font, min_height)
-        _style(ax, kind, width, 0.0, 2.0 if kind == "ICM" else 1.0,
-               not show_positions_once or row == n - 1)
+        _style(ax, kind, width, 0.0, ymax, not show_positions_once or row == n - 1, shared_x=True)
         ax.set_title(names[k], fontsize=10, loc="left")
     fig.tight_layout()
     return fig
@@ -256,14 +349,18 @@ def plot_motif_tree(
     pseudocount: float = UM_PSEUDOCOUNT,
     colours: dict | None = None,
     font: str = "DejaVu Sans",
+    min_height: float = 0.01,
+    rc_text: str = " [RC]",
     row_height: float = 0.55,
-    **align_kw,
+    **kwargs,
 ):
     """Dendrogram of a [`MotifTree`][moodspy.MotifTree] with a logo next to each leaf.
 
     Logos are aligned to each other (see [`align_motifs`][moodspy.align_motifs])
     unless ``align=False``. Pass a list of motifs to build the tree with
-    default [`motif_tree`][moodspy.motif_tree] settings first.
+    [`motif_tree`][moodspy.motif_tree] first; comparison keyword arguments
+    (``method``, ``linkage``, ``min_overlap``, ``min_mean_ic``, ``try_rc``,
+    etc.) are forwarded to ``motif_tree`` and ``align_motifs`` as applicable.
 
     Returns
     -------
@@ -273,9 +370,17 @@ def plot_motif_tree(
 
     from .compare import MotifTree, align_motifs, motif_tree
 
+    if kind not in ("ICM", "PPM"):
+        raise ValueError("kind must be 'ICM' or 'PPM'")
+    unknown = set(kwargs) - (_TREE_ONLY_KEYS | _ALIGN_ONLY_KEYS | _SHARED_COMPARE_KEYS)
+    if unknown:
+        raise TypeError(f"plot_motif_tree() got unexpected keyword arguments: {sorted(unknown)}")
+
     plt = _plt()
+    tree_kw = {k: v for k, v in kwargs.items() if k in (_TREE_ONLY_KEYS | _SHARED_COMPARE_KEYS)}
+    align_kw = {k: v for k, v in kwargs.items() if k in (_ALIGN_ONLY_KEYS | _SHARED_COMPARE_KEYS)}
     if not isinstance(tree, MotifTree):
-        tree = motif_tree(tree)
+        tree = motif_tree(tree, pseudocount=pseudocount, **tree_kw)
     n = len(tree.motifs)
     labels = tree.labels
     if logos:
@@ -291,14 +396,27 @@ def plot_motif_tree(
                 full = np.zeros((4, width))
                 full[:, : m.length] = _heights(m, kind, pseudocount)
                 mats[lab], rc[lab] = full, False
+        display_labels = {lab: lab + (rc_text if rc[lab] else "") for lab in labels}
+        max_label = max((len(s) for s in display_labels.values()), default=4)
+        label_pad = max(0.45 * width, 0.55 * max_label)
+        right_units = width + 0.8 + label_pad
         fig, (ax_t, ax_l) = plt.subplots(
-            1, 2, figsize=(3 + 0.3 * width, max(2.0, row_height * n)),
-            gridspec_kw={"width_ratios": [1.0, max(1.0, 0.12 * width)], "wspace": 0.02},
+            1,
+            2,
+            figsize=(max(4.5, 2.8 + 0.28 * right_units), max(2.0, row_height * n)),
+            gridspec_kw={"width_ratios": [1.0, max(1.0, 0.12 * right_units)], "wspace": 0.02},
         )
     else:
         fig, ax_t = plt.subplots(figsize=(4, max(2.0, row_height * n)))
-    d = dendrogram(tree.linkage, orientation="left", labels=labels, ax=ax_t, no_labels=logos,
-                   color_threshold=0, above_threshold_color="0.3")
+    d = dendrogram(
+        tree.linkage,
+        orientation="left",
+        labels=labels,
+        ax=ax_t,
+        no_labels=logos,
+        color_threshold=0,
+        above_threshold_color="0.3",
+    )
     for side in ("top", "right", "left"):
         ax_t.spines[side].set_visible(False)
     ax_t.set_xlabel("distance")
@@ -307,20 +425,26 @@ def plot_motif_tree(
         return fig
     # dendrogram leaves sit at y = 5, 15, 25, ... from the bottom
     ax_l.set_ylim(0, 10 * n)
-    ax_l.set_xlim(-0.5, width + 0.5 + 0.45 * width)
+    ax_l.set_xlim(-0.5, width + 0.8 + label_pad)
     ax_l.axis("off")
     scale = 8.0 / (2.0 if kind == "ICM" else 1.0)
+    col_map = colours or DNA_COLOURS
+    paths: list = []
+    facecolors: list = []
     for k, lab in enumerate(d["ivl"]):
-        before = len(ax_l.patches)
-        _draw_matrix(ax_l, mats[lab] * scale, kind, colours or DNA_COLOURS, font, 0.01 * scale)
-        _shift(ax_l.patches[before:], 10 * k + 1)  # up to this leaf's row
-        ax_l.text(width + 0.8, 10 * k + 5, lab + (" [RC]" if rc[lab] else ""), va="center", fontsize=9)
+        _collect_matrix_paths(
+            paths,
+            facecolors,
+            mats[lab],
+            kind,
+            col_map,
+            font,
+            min_height,
+            x0=0.0,
+            y0=10 * k + 1,
+            y_scale=scale,
+        )
+        ax_l.text(width + 0.8, 10 * k + 5, display_labels[lab], va="center", fontsize=9)
+    _add_collection(ax_l, paths, facecolors)
     fig.subplots_adjust(left=0.04, right=0.98, bottom=min(0.3, 0.7 / fig.get_figheight()), top=0.98)
     return fig
-
-
-def _shift(patches, dy: float) -> None:
-    from matplotlib.transforms import Affine2D
-
-    for p in patches:
-        p.set_path(Affine2D().translate(0, dy).transform_path(p.get_path()))

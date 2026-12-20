@@ -184,6 +184,7 @@ motifs = mp.read_motifs("JASPAR2024_CORE_vertebrates_non-redundant_pfms_jaspar.t
 
 mp.motif_table(motifs)                          # length, total / mean IC, IUPAC consensus
 mp.trim_motifs(motifs, min_ic=0.25)             # cut uninformative edges
+mp.motif_to_ohe(motifs[0], min_ic=0.15)         # (4, W) int8 one-hot (n= for sampled batch)
 mp.compare_motifs(motifs, method="PCC")         # all vs all; 12 metrics, 7 score strategies
 mp.compare_motifs_lite(denovo, targets=motifs)  # Tomtom-style p / q-values for annotation
 mp.merge_similar(motifs, threshold=0.95)        # cluster and merge a redundant database

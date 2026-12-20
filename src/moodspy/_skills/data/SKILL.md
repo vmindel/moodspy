@@ -24,7 +24,7 @@ columns in pandas groupby.
 | **motifs**: building `Motif`, counts vs probabilities vs log-odds, pseudocounts, labels, file formats | `references/motifs-io.md` |
 | **thresholds and background**: `p_cutoff`, `bg=`, `threshold_from_p`, negative thresholds, `motifmatchr_compat` | `references/thresholds-background.md` |
 | **reusing a `Scanner`**, threads, `w`, memory, numba compile time, batching a genome | `references/scanner-performance.md` |
-| **motif and sequence tools** (universalmotif port): IC, consensus, trimming, `compare_motifs` / `compare_motifs_lite`, merging, clustering, logos, `get_bkg`, shuffling, simulated sequences, implanting, masking | `references/motif-tools.md` |
+| **motif and sequence tools** (universalmotif port): IC, consensus, trimming, `motif_to_ohe`, `compare_motifs` / `compare_motifs_lite`, merging, clustering, logos, `get_bkg`, shuffling, simulated sequences, implanting, masking | `references/motif-tools.md` |
 | **porting R motifmatchr / MOODS-python** code or comparing against their results | `references/from-motifmatchr.md` |
 | "**are these hits correct?**": independent brute-force check of a scan | `scripts/check_hits.py` |
 

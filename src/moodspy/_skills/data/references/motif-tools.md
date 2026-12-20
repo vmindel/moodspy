@@ -16,7 +16,9 @@ mp.SIMILARITY_METHODS / mp.DISTANCE_METHODS   # frozenset of compare_motifs metr
 mp.trim_motifs(motifs, min_ic=0.25, trim_from="both")   # list; fully trimmed ones dropped + warning (raises if all drop)
 mp.create_motif("TGASTCA" | ["ACGT", ...] | 12, nsites=100, name=, rng=)
 mp.shuffle_motifs(motifs, k=2, rng=)  # pooled column shuffle (null motifs)
-mp.sample_sites(m, n=100, rng=); mp.round_motif(m, 0.05); mp.score_match(m, sites)
+mp.sample_sites(m, n=100, rng=, pseudocount=1.0); mp.round_motif(m, 0.05); mp.score_match(m, sites)
+mp.motif_to_ohe(m, min_ic=0.15, *, n=None, rng=None, round_tol=None, pseudocount=1.0,
+                background=None, relative_entropy=False, dtype=np.int8)  # (4, W) consensus or (n, 4, W) sampled; ic < min_ic -> all-zero
 
 mp.compare_motifs(motifs, targets=None, *, method="PCC", use_type="PPM", try_rc=True,
                   min_overlap=6, min_mean_ic=0.25, min_position_ic=0, relative_entropy=False,
@@ -48,6 +50,13 @@ anything `match_motifs` does.
 
 ## Footguns
 
+- **`motif_to_ohe` masks low-IC columns in both modes**: positions with
+  `ic < min_ic` (default 0.15 bits) become all-zero columns (`tangermeme.ersatz.substitute`
+  leaves background untouched there); pass `min_ic=0` to encode every non-zero column.
+  With `round_tol=` (e.g. `0.05`) and `n=`, `min_ic` is evaluated on the unrounded motif
+  first before `round_motif` drops rare tail probabilities prior to sampling.
+  For `ersatz.substitute` (which requires 3-D motifs), pass `torch.from_numpy(ohe)[None]`
+  for consensus `(4, W)` or `torch.from_numpy(batch)` directly for sampled `(n, 4, W)`.
 - **Pseudocount is 1 here, 0.8 in scanning.** These functions follow
   universalmotif: counts become `(n + 1/4) / (N + 1)`; probability
   matrices (MEME, HOMER) are used as written, without the nsites-scaled

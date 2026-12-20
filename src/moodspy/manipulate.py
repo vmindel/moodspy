@@ -15,6 +15,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from ._alphabet import ALPHABET, encode, encode_many
@@ -337,16 +338,135 @@ def shuffle_motifs(motifs: Any, k: int = 2, rng: RngLike = None) -> list[Motif]:
     return out
 
 
-def sample_sites(motif: Any, n: int = 100, rng: RngLike = None) -> list[str]:
-    """Draw ``n`` sites from a motif, each position independently from its column."""
-    p = ppm(as_motif(motif))
+def _sample_indices(p: np.ndarray, n: int, rng: RngLike) -> np.ndarray:
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 0:
+        raise ValueError("n must be an integer >= 0")
+    n_int = int(n)
     gen = as_rng(rng)
     cum = np.cumsum(p, axis=0)
     cum[-1] = 1.0
-    u = gen.random((n, p.shape[1]))
-    idx = np.minimum((u[:, None, :] >= cum[None, :, :]).sum(axis=1), 3)
+    u = gen.random((n_int, p.shape[1]))
+    return np.minimum((u[:, None, :] >= cum[None, :, :]).sum(axis=1), 3)
+
+
+def sample_sites(
+    motif: Any,
+    n: int = 100,
+    rng: RngLike = None,
+    pseudocount: float = UM_PSEUDOCOUNT,
+) -> list[str]:
+    """Draw ``n`` sites from a motif, each position independently from its column."""
+    p = ppm(as_motif(motif), pseudocount)
+    idx = _sample_indices(p, n, rng)
     letters = np.frombuffer(ALPHABET.encode(), dtype=np.uint8)[idx]
     return [row.tobytes().decode() for row in letters]
+
+
+def motif_to_ohe(
+    motif: Any,
+    min_ic: float = 0.15,
+    *,
+    n: int | None = None,
+    rng: RngLike = None,
+    round_tol: float | None = None,
+    pseudocount: float = UM_PSEUDOCOUNT,
+    background: Any = None,
+    relative_entropy: bool = False,
+    dtype: npt.DTypeLike = np.int8,
+) -> np.ndarray:
+    """Convert a motif to a one-hot encoded NumPy array (``A, C, G, T`` order).
+
+    Positions whose information content falls below ``min_ic`` bits (or whose
+    probability column sums to zero) are left as all-zero columns — the same
+    convention used by ``tangermeme.ersatz.substitute`` to leave background
+    bases untouched. Pass ``min_ic=0`` to encode every non-zero column.
+
+    With ``n=None`` (default), returns the argmax consensus as a ``(4, W)``
+    array. With an integer ``n``, draws ``n`` sites independently from the
+    motif's column probabilities (using the same RNG stream as
+    [`sample_sites`][moodspy.sample_sites]) and returns an ``(n, 4, W)``
+    batch without a string round-trip.
+
+    When ``round_tol`` is given alongside ``n``, column IC is evaluated on
+    the **unrounded** motif first (so rounding cannot inflate a flat flank
+    column above ``min_ic``), and the motif is then rounded with
+    [`round_motif`][moodspy.round_motif] before sampling so rare tail bases
+    below ``round_tol`` are never drawn.
+
+    Parameters
+    ----------
+    motif
+        A [`Motif`][moodspy.Motif], Biopython motif, raw ``(4, W)`` or
+        ``(W, 4)`` matrix, DataFrame or nucleotide mapping.
+    min_ic
+        Minimum column information content (in bits) to encode; columns below
+        this threshold become all-zero in both consensus and sampled modes.
+        Set to ``0`` to disable IC masking.
+    n
+        Number of sites to sample from the motif's probability matrix. When
+        ``None`` (default), encodes the single consensus sequence with shape
+        ``(4, W)``. When an integer ``>= 0``, returns shape ``(n, 4, W)``.
+    rng
+        Seed or ``numpy.random.Generator`` used when ``n`` is given.
+    round_tol
+        Optional probability threshold in ``[0, 1]`` passed to
+        [`round_motif`][moodspy.round_motif] before sampling (after ``min_ic``
+        masking is computed on the unrounded motif). ``None`` (default) does
+        not round.
+    pseudocount
+        Pseudocount for count matrices (universalmotif convention, default 1).
+    background
+        Background frequencies for ``relative_entropy=True`` (default: the
+        motif's own background, usually uniform).
+    relative_entropy
+        Compute column IC as relative entropy against ``background`` instead
+        of ``2 - H`` (same as [`motif_ic`][moodspy.motif_ic]).
+    dtype
+        NumPy dtype of the returned array (default ``np.int8``, matching
+        ``tangermeme.utils.one_hot_encode``).
+
+    Returns
+    -------
+    numpy.ndarray
+        Binary one-hot array of shape ``(4, W)`` when ``n is None`` or
+        ``(n, 4, W)`` when ``n`` is given, with rows/axis ``-2`` in
+        ``A, C, G, T`` order. For ``tangermeme.ersatz.substitute`` (which
+        expects a 3-D motif tensor), pass ``torch.from_numpy(ohe)[None]`` for
+        consensus mode or ``torch.from_numpy(batch)`` directly when ``n`` is
+        set.
+    """
+    if isinstance(min_ic, (bool, np.bool_)) or not isinstance(min_ic, (int, float, np.integer, np.floating)):
+        raise ValueError("min_ic must be a finite number >= 0")
+    min_ic_f = float(min_ic)
+    if not np.isfinite(min_ic_f) or min_ic_f < 0:
+        raise ValueError("min_ic must be a finite number >= 0")
+    round_tol_f: float | None = None
+    if round_tol is not None:
+        if isinstance(round_tol, (bool, np.bool_)) or not isinstance(round_tol, (int, float, np.integer, np.floating)):
+            raise ValueError("round_tol must be a finite number between 0 and 1")
+        round_tol_f = float(round_tol)
+        if not np.isfinite(round_tol_f) or not 0.0 <= round_tol_f <= 1.0:
+            raise ValueError("round_tol must be a finite number between 0 and 1")
+    m = as_motif(motif)
+    p = ppm(m, pseudocount)
+    bg = m.background if background is None else check_background(background)
+    ic = _ic_columns(p, bg, relative_entropy).sum(axis=0)
+    keep = (p.sum(axis=0) > 0) & (ic >= min_ic_f)
+    w = p.shape[1]
+    cols = np.flatnonzero(keep)
+
+    if n is None:
+        out = np.zeros((4, w), dtype=dtype)
+        if cols.size:
+            out[p[:, cols].argmax(axis=0), cols] = 1
+        return out
+
+    p_draw = round_motif(m, pct_tolerance=round_tol_f).matrix if round_tol_f is not None else p
+    idx = _sample_indices(p_draw, n, rng)
+    out = np.zeros((idx.shape[0], 4, w), dtype=dtype)
+    if cols.size and idx.shape[0]:
+        out[np.arange(idx.shape[0])[:, None], idx[:, cols], cols] = 1
+    return out
 
 
 def round_motif(motif: Any, pct_tolerance: float = 0.05) -> Motif:

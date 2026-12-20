@@ -66,6 +66,40 @@ Motif('AP-1', length=7, kind='probability', consensus='TGACTCA') TGASTCA
  [0. 1. 0. 0. 1. 5. 5. 5. 0. 0.]]
 ```
 
+[`motif_to_ohe`][moodspy.motif_to_ohe] converts a motif directly into a one-hot encoded NumPy
+array (`int8`, rows `A, C, G, T`) without a string round-trip. Columns below `min_ic`
+(default `0.15` bits) are left all-zero, matching `tangermeme.ersatz.substitute`'s convention
+for keeping background bases untouched. Pass `n=` to draw a batch of sampled instances
+`(n, 4, W)`, and optionally `round_tol=` (e.g. `0.05`) to drop rare tail probabilities via
+[`round_motif`][moodspy.round_motif] after applying `min_ic` on the unrounded motif:
+
+```python
+ohe = mp.motif_to_ohe(mp.create_motif("ANRGT"))
+print(ohe)
+batch = mp.motif_to_ohe(motifs[1], n=32, round_tol=0.05, rng=0)
+print(batch.shape, batch.dtype)
+```
+
+```text
+[[1 0 1 0 0]
+ [0 0 0 0 0]
+ [0 0 0 1 0]
+ [0 0 0 0 1]]
+(32, 4, 10) int8
+```
+
+This plugs directly into PyTorch / `tangermeme` perturbation workflows (note that
+`ersatz.substitute` expects a 3-D motif tensor, so add a leading batch axis with `[None]`
+for a single consensus motif):
+
+```py
+import torch
+from tangermeme.ersatz import substitute
+
+X_cons = substitute(bg, torch.from_numpy(mp.motif_to_ohe(m))[None])
+X_samp = substitute(bg, torch.from_numpy(mp.motif_to_ohe(m, n=len(bg), round_tol=0.05, rng=0)))
+```
+
 ## Comparing motifs
 
 [`compare_motifs`][moodspy.compare_motifs] scores every alignment with at least

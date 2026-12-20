@@ -42,7 +42,7 @@ res.to_anndata()
 | [Peaks and genomes](tutorials/peaks-and-genomes.md) | BED / DataFrame regions with a FASTA genome |
 | [Single-cell ATAC](tutorials/single-cell-atac.md) | AnnData peaks, `varm` annotation, per-cell counts |
 | [Working with motifs](tutorials/motifs.md) | motif kinds, pseudocounts, thresholds, file formats |
-| [Motif and sequence tools](tutorials/motif-tools.md) | compare, merge, cluster, plot logos; shuffle, simulate, mask sequences |
+| [Motif and sequence tools](tutorials/motif-tools.md) | compare, merge, cluster, one-hot encode, plot logos; shuffle, simulate, mask sequences |
 | [Scanners and performance](tutorials/scanner.md) | reusing a scanner, threads, whole genomes |
 | [Coming from motifmatchr](tutorials/from-motifmatchr.md) | translation table and differences |
 | [API reference](api/match.md) | every public function and class |

@@ -23,6 +23,8 @@
 
 ::: moodspy.sample_sites
 
+::: moodspy.motif_to_ohe
+
 ::: moodspy.round_motif
 
 ::: moodspy.score_match
